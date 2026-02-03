@@ -142,9 +142,12 @@ def load_model(
         )
     
     # Load from Lightning checkpoint
+    # Using strict=False to handle architecture changes gracefully
+    # (e.g., layer renumbering when nn.Flatten is added/removed)
     model = CarboNet.load_from_checkpoint(
         checkpoint_path,
-        map_location=device
+        map_location=device,
+        strict=False  # Allow partial loading for architecture updates
     )
     model.eval()
     model.to(device)

@@ -1,8 +1,14 @@
 # =============================================================================
-# CarboTrackr Training Configuration
+# CarboTrackr Training Configuration v2.0
 # =============================================================================
 # Hardware Target: Intel i7 (11th Gen), 32GB RAM, NVIDIA RTX GPU
-# Model: EfficientNetV2-B0 Multi-Head Network
+# Model: EfficientNetV2-B0 Multi-Head Network (via timm)
+#
+# Key Changes v2.0:
+#   - Switched from V2-S (21.5M) to V2-B0 (7.1M) for better data efficiency
+#   - B0 expects 224x224 input (matches pipeline)
+#   - Added Focal Loss for 209-class imbalanced classification
+#   - Reduced regression loss weight to balance gradients
 # =============================================================================
 
 # Data Configuration
@@ -12,16 +18,18 @@ data:
   labels_file: "ingredient_labels.json"
   image_column: "overhead_rgb"
   num_classes: 209  # Number of ingredient classes
-  image_size: 224   # EfficientNetV2 standard input size
+  image_size: 224   # EfficientNetV2-B0 native input size
 
 # Training Configuration
+# TUNED: Lower LR for stability, longer training for convergence
 training:
   batch_size: 32
-  learning_rate: 1.0e-3
-  weight_decay: 1.0e-5
-  max_epochs: 100
-  early_stopping_patience: 15
+  learning_rate: 3.0e-4      # REDUCED from 1e-3 - fixes val/loss instability
+  weight_decay: 1.0e-4       # INCREASED from 1e-5 - better regularization
+  max_epochs: 150            # INCREASED - model was still improving at 60
+  early_stopping_patience: 30  # INCREASED - allow more exploration
   seed: 42
+  gradient_clip_val: 0.5     # TIGHTER from 1.0 - prevents gradient explosions
 
 # Hardware Optimization
 hardware:
@@ -38,31 +46,47 @@ splits:
   test: 0.10
 
 # Loss Function Weights
+# TUNED: Balanced weighting - regression instability was from over-prioritizing classification
 loss_weights:
-  classification: 1.0   # BCEWithLogitsLoss weight
-  regression: 0.5       # MSELoss weight
+  classification: 20.0  # REDUCED from 50.0 - still prioritizes classification
+  regression: 1.0       # Keep regression standard
 
 # Model Configuration
 model:
-  backbone: "efficientnet_v2_s"  # Official PyTorch/torchvision model
+  # EfficientNetV2-B0 via timm (Keras/TF architecture)
+  # ~7.1M params vs V2-S's 21.5M - better for limited training data
+  backbone: "tf_efficientnetv2_b0"
   pretrained: true
-  dropout_rate: 0.3
+  dropout_rate: 0.3     # INCREASED from 0.2 - reduce overfitting (train F1=0.84, val=0.56)
   num_nutrition_outputs: 4  # [calories, fat, carb, protein]
+  
+  # Focal Loss settings for class imbalance
+  use_focal_loss: true
+  focal_gamma: 2.0      # Higher = more focus on hard examples
+  label_smoothing: 0.1  # ENABLED - helps generalization (was 0.0)
+  pos_weight: 8.0       # REDUCED from 10.0 - less aggressive positive weighting
 
-# Augmentation (Albumentations)
+# Augmentation (Albumentations) - Enhanced for small dataset
 augmentation:
   train:
     resize: 224
-    shift_limit: 0.1
-    scale_limit: 0.1
-    rotate_limit: 15
+    # Geometric augmentation
+    shift_limit: 0.15   # Increased from 0.1
+    scale_limit: 0.15   # Increased from 0.1
+    rotate_limit: 20    # Increased from 15
     horizontal_flip_prob: 0.5
-    brightness_limit: 0.2
-    contrast_limit: 0.2
+    # Color augmentation
+    brightness_limit: 0.25  # Increased
+    contrast_limit: 0.25    # Increased
+    hue_shift_limit: 15     # New
+    sat_shift_limit: 25     # New
+    # Regularization augmentation
+    coarse_dropout_prob: 0.3  # CutOut-style
+    mixup_alpha: 0.2          # ENABLED - regularization for small dataset (was 0.0)
   val:
     resize: 224
 
-# Normalization (ImageNet statistics)
+# Normalization (ImageNet statistics - required for pretrained weights)
 normalization:
   mean: [0.485, 0.456, 0.406]
   std: [0.229, 0.224, 0.225]

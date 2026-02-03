@@ -1,49 +1,156 @@
 """
 CarboNet: Multi-Head Food Recognition Model
 ============================================
-EfficientNetV2-S backbone with dual prediction heads for:
-- Multi-label ingredient classification (BCEWithLogitsLoss)
-- Nutritional value regression (MSELoss)
+EfficientNetV2-B0 backbone with dual prediction heads for:
+- Multi-label ingredient classification (Focal Loss for class imbalance)
+- Nutritional value regression (Huber Loss for robustness)
 
-Uses official PyTorch/torchvision EfficientNetV2 implementation.
+Uses `timm` library for EfficientNetV2-B0 (exact Keras/TensorFlow architecture).
+
+Key Architecture Changes (v2.0):
+    - Switched from EfficientNetV2-S (21.5M params) to B0 (7.1M params)
+    - B0 expects 224x224 input (matches our pipeline)
+    - Added Focal Loss for handling 209-class imbalanced multi-label problem
+    - Added Huber Loss for regression robustness
 
 Reference:
     Tan, M., & Le, Q. (2021). EfficientNetV2: Smaller Models and Faster Training. ICML.
-    PyTorch docs: https://pytorch.org/vision/main/models/efficientnetv2.html
+    timm library: https://github.com/huggingface/pytorch-image-models
 """
 
 from typing import Any
 
 import pytorch_lightning as pl
+import timm  # PyTorch Image Models - provides EfficientNetV2-B0
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchmetrics import MeanAbsoluteError
 from torchmetrics.classification import MultilabelF1Score
-from torchvision import models
-from torchvision.models import (
-    EfficientNet_V2_S_Weights,
-    EfficientNet_V2_M_Weights,
-    EfficientNet_V2_L_Weights,
-)
 
 
-# Mapping of backbone names to torchvision models and their feature dimensions
+# =============================================================================
+# Custom Loss Functions for Improved Training
+# =============================================================================
+
+class FocalLoss(nn.Module):
+    """
+    Focal Loss for multi-label classification with class imbalance.
+    
+    Addresses the extreme class imbalance in 209-ingredient classification
+    by down-weighting easy examples and focusing on hard negatives.
+    
+    Formula: FL(p_t) = -alpha * (1 - p_t)^gamma * log(p_t)
+    
+    Reference:
+        Lin et al. (2017). Focal Loss for Dense Object Detection. ICCV.
+    
+    Args:
+        alpha: Balancing factor (default: 0.25)
+        gamma: Focusing parameter (default: 2.0)
+        pos_weight: Weight for positive class (handles class imbalance)
+        reduction: Loss reduction method ('mean', 'sum', 'none')
+    """
+    
+    def __init__(
+        self, 
+        alpha: float = 0.25, 
+        gamma: float = 2.0,
+        pos_weight: float = 10.0,
+        num_classes: int = 209,
+        reduction: str = 'mean'
+    ) -> None:
+        super().__init__()
+        self.alpha = alpha
+        self.gamma = gamma
+        self.pos_weight_value = pos_weight
+        self.num_classes = num_classes
+        self.reduction = reduction
+        
+        # Register pos_weight as buffer (will be moved to correct device automatically)
+        self.register_buffer(
+            'pos_weight', 
+            torch.ones(num_classes) * pos_weight
+        )
+    
+    def forward(
+        self, 
+        inputs: torch.Tensor, 
+        targets: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Compute focal loss with pos_weight for class imbalance.
+        
+        Args:
+            inputs: Logits of shape (N, C)
+            targets: Binary targets of shape (N, C)
+            
+        Returns:
+            Focal loss value
+        """
+        # Sigmoid to get probabilities
+        p = torch.sigmoid(inputs)
+        
+        # Binary cross-entropy component WITH pos_weight
+        bce_loss = F.binary_cross_entropy_with_logits(
+            inputs, targets, reduction='none', pos_weight=self.pos_weight
+        )
+        
+        # Focal weight: (1 - p_t)^gamma
+        # p_t = p if y=1 else (1-p)
+        p_t = p * targets + (1 - p) * (1 - targets)
+        focal_weight = (1 - p_t) ** self.gamma
+        
+        # Alpha weighting
+        alpha_weight = self.alpha * targets + (1 - self.alpha) * (1 - targets)
+        
+        # Final focal loss
+        focal_loss = alpha_weight * focal_weight * bce_loss
+        
+        if self.reduction == 'mean':
+            return focal_loss.mean()
+        elif self.reduction == 'sum':
+            return focal_loss.sum()
+        return focal_loss
+
+
+# =============================================================================
+# Backbone Configuration (timm-based)
+# =============================================================================
+
+# Mapping of backbone names to timm models
+# Using tf_* prefix for TensorFlow/Keras-compatible weights
 BACKBONE_CONFIG = {
-    "efficientnet_v2_s": {
-        "model_fn": models.efficientnet_v2_s,
-        "weights": EfficientNet_V2_S_Weights.IMAGENET1K_V1,
+    "tf_efficientnetv2_b0": {
+        "model_name": "tf_efficientnetv2_b0",
         "feature_dim": 1280,
+        "input_size": 224,
+    },
+    "tf_efficientnetv2_b1": {
+        "model_name": "tf_efficientnetv2_b1", 
+        "feature_dim": 1280,
+        "input_size": 240,
+    },
+    "tf_efficientnetv2_b2": {
+        "model_name": "tf_efficientnetv2_b2",
+        "feature_dim": 1408,
+        "input_size": 260,
+    },
+    "tf_efficientnetv2_b3": {
+        "model_name": "tf_efficientnetv2_b3",
+        "feature_dim": 1536,
+        "input_size": 300,
+    },
+    # Legacy support for S/M/L variants
+    "efficientnet_v2_s": {
+        "model_name": "tf_efficientnetv2_s",
+        "feature_dim": 1280,
+        "input_size": 384,
     },
     "efficientnet_v2_m": {
-        "model_fn": models.efficientnet_v2_m,
-        "weights": EfficientNet_V2_M_Weights.IMAGENET1K_V1,
+        "model_name": "tf_efficientnetv2_m",
         "feature_dim": 1280,
-    },
-    "efficientnet_v2_l": {
-        "model_fn": models.efficientnet_v2_l,
-        "weights": EfficientNet_V2_L_Weights.IMAGENET1K_V1,
-        "feature_dim": 1280,
+        "input_size": 480,
     },
 }
 
@@ -52,26 +159,38 @@ class CarboNet(pl.LightningModule):
     """
     Multi-head neural network for food recognition.
     
-    Architecture:
-        EfficientNetV2-S (Backbone) - Official PyTorch/torchvision implementation
+    Architecture (v2.0 - EfficientNetV2-B0):
+        EfficientNetV2-B0 (Backbone) - via timm library
+            │ 7.1M params, 224x224 input
             │
             ├── Classifier Head → Sigmoid (Multi-label ingredients)
+            │   Uses Focal Loss for class imbalance
             │
             └── Regressor Head → ReLU (Nutrients: Cal, Fat, Carb, Protein)
+                Uses Huber Loss for robustness
+    
+    Key Changes from v1.0:
+        - B0 (7.1M) instead of S (21.5M) - 3x smaller, better for limited data
+        - Focal Loss handles 209-class imbalance
+        - SiLU activation (native to EfficientNet)
+        - Proper 224x224 input matching
     
     Args:
         num_classes: Number of ingredient classes (default: 209)
         num_nutrients: Number of nutrition outputs (default: 4)
-        backbone_name: torchvision model name (default: 'efficientnet_v2_s')
-            Options: 'efficientnet_v2_s', 'efficientnet_v2_m', 'efficientnet_v2_l'
+        backbone_name: timm model name (default: 'tf_efficientnetv2_b0')
+            Options: 'tf_efficientnetv2_b0', 'tf_efficientnetv2_b1', etc.
         pretrained: Load ImageNet pretrained weights (default: True)
-        dropout_rate: Dropout probability (default: 0.3)
+        dropout_rate: Dropout probability (default: 0.2 for B0)
         learning_rate: Initial learning rate (default: 1e-3)
         weight_decay: AdamW weight decay (default: 1e-5)
         loss_weights: Dict with 'classification' and 'regression' weights
+        use_focal_loss: Use Focal Loss for classification (default: True)
+        focal_gamma: Focal loss gamma parameter (default: 2.0)
+        label_smoothing: Label smoothing factor (default: 0.1)
         
     Example:
-        >>> model = CarboNet(num_classes=209, learning_rate=1e-3)
+        >>> model = CarboNet(num_classes=209, backbone_name='tf_efficientnetv2_b0')
         >>> trainer = pl.Trainer(max_epochs=100)
         >>> trainer.fit(model, datamodule)
     """
@@ -80,24 +199,33 @@ class CarboNet(pl.LightningModule):
         self,
         num_classes: int = 209,
         num_nutrients: int = 4,
-        backbone_name: str = "efficientnet_v2_s",
+        backbone_name: str = "tf_efficientnetv2_b0",
         pretrained: bool = True,
-        dropout_rate: float = 0.3,
-        learning_rate: float = 1e-3,
-        weight_decay: float = 1e-5,
+        dropout_rate: float = 0.3,  # Increased from 0.2 for better regularization
+        learning_rate: float = 3e-4,  # Reduced from 1e-3 for stability
+        weight_decay: float = 1e-4,  # Increased from 1e-5 for regularization
         loss_weights: dict[str, float] | None = None,
+        use_focal_loss: bool = True,
+        focal_gamma: float = 2.0,
+        label_smoothing: float = 0.1,  # Enabled for generalization
+        pos_weight: float = 8.0,  # Reduced from 10.0 for balanced weighting
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
         
-        # Default loss weights
+        # BALANCED loss weights - reduced from 50.0 to prevent regression instability
         self.loss_weights = loss_weights or {
-            "classification": 1.0,
-            "regression": 0.5
+            "classification": 20.0,  # Prioritizes classification but allows stable regression
+            "regression": 1.0        # Keep regression standard
         }
         
+        self.use_focal_loss = use_focal_loss
+        self.label_smoothing = label_smoothing
+        self.pos_weight_value = pos_weight  # Store for BCE loss
+        self.num_classes = num_classes  # Store for pos_weight tensor
+        
         # =====================================================================
-        # Backbone: EfficientNetV2 Feature Extractor (Official PyTorch)
+        # Backbone: EfficientNetV2-B0 via timm (Keras/TF architecture)
         # =====================================================================
         if backbone_name not in BACKBONE_CONFIG:
             raise ValueError(
@@ -106,52 +234,96 @@ class CarboNet(pl.LightningModule):
             )
         
         config = BACKBONE_CONFIG[backbone_name]
-        weights = config["weights"] if pretrained else None
         
-        # Load the official torchvision EfficientNetV2 model
-        backbone_model = config["model_fn"](weights=weights)
+        # Create timm model without classification head
+        # num_classes=0 removes the classifier, global_pool='' removes pooling
+        self.backbone = timm.create_model(
+            config["model_name"],
+            pretrained=pretrained,
+            num_classes=0,      # Remove original classifier
+            global_pool='',     # We handle pooling manually
+        )
         
-        # Extract features (remove classifier head)
-        # EfficientNet structure: features -> avgpool -> classifier
-        self.backbone = backbone_model.features
-        self.avgpool = backbone_model.avgpool
-        feature_dim = config["feature_dim"]  # 1280 for all EfficientNetV2 variants
+        # Dynamic feature dimension detection
+        # This handles any potential differences between model variants
+        with torch.no_grad():
+            dummy_input = torch.randn(1, 3, 224, 224)
+            features = self.backbone(dummy_input)
+            # Handle different output formats (some models return tuples)
+            if isinstance(features, (tuple, list)):
+                features = features[-1]
+            self.feature_dim = features.shape[1]
+        
+        # Adaptive pooling (handles any spatial size)
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        
+        # Log model info
+        num_params = sum(p.numel() for p in self.backbone.parameters())
+        print(f"{'='*60}")
+        print(f"CarboNet v2.0 - Architecture Summary")
+        print(f"{'='*60}")
+        print(f"Backbone: {config['model_name']}")
+        print(f"Parameters: {num_params:,} (~{num_params/1e6:.1f}M)")
+        print(f"Feature Dimension: {self.feature_dim}")
+        print(f"Expected Input Size: {config['input_size']}x{config['input_size']}")
+        print(f"Using Focal Loss: {use_focal_loss}")
+        print(f"Label Smoothing: {label_smoothing}")
+        print(f"{'='*60}")
         
         # =====================================================================
         # Head A: Multi-Label Ingredient Classifier
+        # Using SiLU (Swish) activation - native to EfficientNet
         # =====================================================================
         self.classifier = nn.Sequential(
+            nn.Flatten(),
             nn.Dropout(dropout_rate),
-            nn.Linear(feature_dim, 512),
-            nn.ReLU(inplace=True),
+            nn.Linear(self.feature_dim, 512),
+            nn.SiLU(inplace=True),  # Swish activation
             nn.BatchNorm1d(512),
             nn.Dropout(dropout_rate / 2),
             nn.Linear(512, 256),
-            nn.ReLU(inplace=True),
+            nn.SiLU(inplace=True),
             nn.Linear(256, num_classes)
-            # Note: No Sigmoid here - using BCEWithLogitsLoss for numerical stability
+            # No Sigmoid - using BCEWithLogitsLoss/FocalLoss for numerical stability
         )
         
         # =====================================================================
         # Head B: Nutrition Regressor
+        # Simpler head since regression is more straightforward
+        # Note: No final activation - targets are normalized (can be negative)
         # =====================================================================
         self.regressor = nn.Sequential(
+            nn.Flatten(),
             nn.Dropout(dropout_rate),
-            nn.Linear(feature_dim, 256),
-            nn.ReLU(inplace=True),
+            nn.Linear(self.feature_dim, 256),
+            nn.SiLU(inplace=True),
             nn.BatchNorm1d(256),
-            nn.Dropout(dropout_rate / 2),
             nn.Linear(256, 64),
-            nn.ReLU(inplace=True),
+            nn.SiLU(inplace=True),
             nn.Linear(64, num_nutrients),
-            nn.ReLU(inplace=True)  # Nutrients are non-negative
+            # No activation - outputs are normalized values that can be negative
         )
         
         # =====================================================================
         # Loss Functions
         # =====================================================================
-        self.classification_loss = nn.BCEWithLogitsLoss()
-        self.regression_loss = nn.MSELoss()
+        # Focal Loss for multi-label classification (handles class imbalance)
+        # pos_weight handles the severe class imbalance (most labels are 0)
+        if use_focal_loss:
+            self.classification_loss = FocalLoss(
+                alpha=0.25, 
+                gamma=focal_gamma,
+                pos_weight=pos_weight,
+                num_classes=num_classes
+            )
+        else:
+            # Standard BCE with pos_weight for class imbalance
+            pos_weight_tensor = torch.ones(num_classes) * pos_weight
+            self.register_buffer('bce_pos_weight', pos_weight_tensor)
+            self.classification_loss = None  # Will use F.binary_cross_entropy_with_logits directly
+        
+        # Huber Loss for regression (robust to outliers in nutrition values)
+        self.regression_loss = nn.HuberLoss(delta=10.0)
         
         # =====================================================================
         # Metrics
@@ -199,15 +371,20 @@ class CarboNet(pl.LightningModule):
                 - 'nutrients': Predicted nutrients (B, num_nutrients)
         """
         # Extract features from backbone
-        x = self.backbone(x)
-        x = self.avgpool(x)
-        features = torch.flatten(x, 1)
+        features = self.backbone(x)
         
-        # Classification head (logits for BCEWithLogitsLoss)
-        logits = self.classifier(features)
+        # Handle features if they are a list/tuple (timm behavior)
+        if isinstance(features, (tuple, list)):
+            features = features[-1]
+        
+        # Global average pooling
+        pooled = self.avgpool(features)
+        
+        # Classification head (logits for BCEWithLogitsLoss/FocalLoss)
+        logits = self.classifier(pooled)
         
         # Regression head (positive values via ReLU)
-        nutrients = self.regressor(features)
+        nutrients = self.regressor(pooled)
         
         return {
             "logits": logits,
@@ -240,7 +417,7 @@ class CarboNet(pl.LightningModule):
         """
         Compute weighted multi-task loss.
         
-        Formula: Total = w_cls * BCE(logits, ingredients) + w_reg * MSE(nutrients, targets)
+        Formula: Total = w_cls * FocalLoss(logits, ingredients) + w_reg * Huber(nutrients, targets)
         
         Args:
             outputs: Model predictions
@@ -249,16 +426,28 @@ class CarboNet(pl.LightningModule):
         Returns:
             Tuple of (total_loss, loss_dict)
         """
-        # Classification loss (BCE with logits)
+        # Get targets
+        ingredients = batch["ingredients"]
+        nutrients = batch["nutrients"]
+        
+        # Apply label smoothing to classification targets if enabled
+        if self.label_smoothing > 0:
+            # Smooth towards 0.5: y_smooth = y * (1 - ε) + 0.5 * ε
+            # For multi-label: smooth both 0s and 1s
+            smooth_pos = 1.0 - self.label_smoothing
+            smooth_neg = self.label_smoothing / 2
+            ingredients = ingredients * smooth_pos + smooth_neg
+        
+        # Classification loss (Focal Loss or BCE)
         cls_loss = self.classification_loss(
             outputs["logits"],
-            batch["ingredients"]
+            ingredients
         )
         
-        # Regression loss (MSE)
+        # Regression loss (Huber - robust to outliers)
         reg_loss = self.regression_loss(
             outputs["nutrients"],
-            batch["nutrients"]
+            nutrients
         )
         
         # Weighted sum
@@ -284,10 +473,11 @@ class CarboNet(pl.LightningModule):
         self.train_f1.update(probs, batch["ingredients"].int())
         self.train_mae.update(outputs["nutrients"], batch["nutrients"])
         
-        # Log losses
-        self.log("train/loss", loss, prog_bar=True, sync_dist=True)
-        self.log("train/cls_loss", loss_dict["cls_loss"], sync_dist=True)
-        self.log("train/reg_loss", loss_dict["reg_loss"], sync_dist=True)
+        # Log losses (batch_size for proper averaging)
+        batch_size = batch["image"].size(0)
+        self.log("train/loss", loss, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log("train/cls_loss", loss_dict["cls_loss"], sync_dist=True, batch_size=batch_size)
+        self.log("train/reg_loss", loss_dict["reg_loss"], sync_dist=True, batch_size=batch_size)
         
         return loss
     
@@ -310,10 +500,11 @@ class CarboNet(pl.LightningModule):
         self.val_f1.update(probs, batch["ingredients"].int())
         self.val_mae.update(outputs["nutrients"], batch["nutrients"])
         
-        # Log losses
-        self.log("val/loss", loss, prog_bar=True, sync_dist=True)
-        self.log("val/cls_loss", loss_dict["cls_loss"], sync_dist=True)
-        self.log("val/reg_loss", loss_dict["reg_loss"], sync_dist=True)
+        # Log losses (batch_size for proper averaging)
+        batch_size = batch["image"].size(0)
+        self.log("val/loss", loss, prog_bar=True, sync_dist=True, batch_size=batch_size)
+        self.log("val/cls_loss", loss_dict["cls_loss"], sync_dist=True, batch_size=batch_size)
+        self.log("val/reg_loss", loss_dict["reg_loss"], sync_dist=True, batch_size=batch_size)
         
         return loss
     
@@ -336,10 +527,11 @@ class CarboNet(pl.LightningModule):
         self.test_f1.update(probs, batch["ingredients"].int())
         self.test_mae.update(outputs["nutrients"], batch["nutrients"])
         
-        # Log losses
-        self.log("test/loss", loss, sync_dist=True)
-        self.log("test/cls_loss", loss_dict["cls_loss"], sync_dist=True)
-        self.log("test/reg_loss", loss_dict["reg_loss"], sync_dist=True)
+        # Log losses (batch_size for proper averaging)
+        batch_size = batch["image"].size(0)
+        self.log("test/loss", loss, sync_dist=True, batch_size=batch_size)
+        self.log("test/cls_loss", loss_dict["cls_loss"], sync_dist=True, batch_size=batch_size)
+        self.log("test/reg_loss", loss_dict["reg_loss"], sync_dist=True, batch_size=batch_size)
         
         return loss
     

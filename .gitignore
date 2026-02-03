@@ -14,3 +14,11 @@ wheels/
 
 # Processed
 /processed_dataset
+
+# Logs
+logs/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# IDE files
