@@ -1,241 +1,263 @@
-# CarboTrackr Data Processing Pipeline
+# CarboTrackr Data Processing & ML Pipeline
 
-> **Data preprocessing and validation pipeline for the CarboTrackr food recognition system.**
+> **End-to-end ML pipeline for food recognition: data preprocessing, model training, and inference API.**
 
-This repository contains the local data preprocessing pipeline that prepares the **Nutrition5k** dataset for training a production-grade computer vision model. It validates image integrity, aligns metadata, generates multi-label classification targets, and stages assets for upload to **AWS SageMaker**.
-
----
-
-## Project Context
-
-CarboTrackr is a production-ready computer vision system that:
-- **Identifies food dishes** from images (multi-label ingredient classification)
-- **Infers nutritional values** (calories, fat, carbs, protein) via regression
-- Integrates with a **React-based mobile client**
-- Uses **EfficientNetV2-B0** as the core model backbone (transfer learning)
-
-This pipeline is the first step in the ML lifecycle — transforming raw dataset files into a clean, validated, SageMaker-ready format.
+This repository contains the complete machine learning pipeline for **CarboTrackr** — a food recognition system that identifies ingredients and estimates nutritional values from food images. Built with PyTorch Lightning for training and FastAPI for inference.
 
 ---
 
-## Dataset
+## 🎯 Project Overview
 
-| Property           | Value                                                     |
-|--------------------|-----------------------------------------------------------|
-| **Primary Source** | [Nutrition5k](https://github.com/google-research-datasets/Nutrition5k) |
-| **Operational Set**| Kaggle streamlined version (~23.5 GB)                     |
-| **Image Sources**  | Overhead RGB + Depth (`realsense_overhead/`), Side angles (`side_angles/`) |
-| **Metadata Files** | `dish_nutrition_values.csv`, `dish_ingredients.csv`, `ingredients_metadata.csv` |
+CarboTrackr is a mobile health application designed to help users track carbohydrate consumption and manage diabetes. The computer vision component:
+
+- **Identifies food dishes** via multi-label ingredient classification (209 classes)
+- **Estimates nutritional values** (Calories, Fat, Carbs, Protein) via regression
+- **Model:** EfficientNetV2-S backbone with dual prediction heads (Official PyTorch/torchvision)
+- **Framework:** PyTorch Lightning + FastAPI
 
 ---
 
-## Pipeline Overview
+## 📁 Project Structure
+
+```text
+carbotrackr-data-proc/
+│
+├── 📂 api/                         # FastAPI Inference Server
+│   ├── __init__.py
+│   └── main.py                     # POST /predict/image endpoint
+│
+├── 📂 src/                         # Core ML Modules
+│   ├── __init__.py
+│   ├── model.py                    # CarboNet (Lightning Module)
+│   └── dataset.py                  # Nutrition5kDataModule
+│
+├── 📂 configs/                     # Configuration Files
+│   └── config.yaml                 # Training hyperparameters
+│
+├── 📂 processed_dataset/           # Processed Training Data
+│   ├── aligned_metadata.csv        # Master CSV with paths & labels
+│   ├── ingredient_labels.json      # Ingredient vocabulary (209 classes)
+│   ├── dataset_statistics.md       # Data quality report
+│   ├── overhead/
+│   │   ├── rgb/                    # Primary training images
+│   │   ├── depth_raw/
+│   │   └── depth_color/
+│   └── side_angles/
+│       ├── camera_A/
+│       ├── camera_B/
+│       ├── camera_C/
+│       └── camera_D/
+│
+├── 📂 archive/                     # Raw Nutrition5k Dataset
+│   ├── dish_ingredients.csv
+│   ├── dish_nutrition_values.csv
+│   ├── ingredients_metadata.csv
+│   └── imagery/
+│
+├── 📂 checkpoints/                 # Saved Model Weights (generated)
+├── 📂 logs/                        # TensorBoard Logs (generated)
+│
+├── main.py                         # Data preprocessing pipeline
+├── train.py                        # Model training script
+├── pyproject.toml                  # Project config & dependencies (uv)
+├── uv.lock                         # Locked dependencies
+├── requirements.txt                # Pip requirements (alternative)
+└── README.md
+```
+
+---
+
+## 🏗️ Model Architecture
 
 ```
-archive/                              processed_dataset/
-├── imagery/                          ├── overhead/
-│   ├── realsense_overhead/           │   ├── rgb/
-│   │   └── <dish_id>/                │   ├── depth_raw/
-│   │       ├── rgb.png               │   └── depth_color/
-│   │       ├── depth_raw.png         ├── side_angles/
-│   │       └── depth_color.png       │   ├── camera_A/
-│   └── side_angles/            →     │   ├── camera_B/
-│       └── <dish_id>/                │   ├── camera_C/
-│           ├── camera_Aframe*.jpeg   │   └── camera_D/
-│           ├── camera_Bframe*.jpeg   ├── aligned_metadata.csv
-│           ├── camera_Cframe*.jpeg   ├── ingredient_labels.json
-│           └── camera_Dframe*.jpeg   └── dataset_statistics.md
-├── dish_nutrition_values.csv
-├── dish_ingredients.csv
-└── ingredients_metadata.csv
+                    ┌────────────────────────┐
+                    │   Input Image (384²)   │
+                    └───────────┬────────────┘
+                                │
+                    ┌───────────▼────────────┐
+                    │    EfficientNetV2-S    │
+                    │ (Official PyTorch/     │
+                    │  torchvision Model)    │
+                    │      1280 features     │
+                    └───────────┬────────────┘
+                                │
+              ┌─────────────────┼─────────────────┐
+              │                                   │
+    ┌─────────▼─────────┐            ┌────────────▼────────────┐
+    │  Regressor Head   │            │   Classifier Head       │
+    │  FC(1280→256→64→4)│            │  FC(1280→512→256→209)   │
+    │       + ReLU      │            │     + Sigmoid           │
+    └─────────┬─────────┘            └────────────┬────────────┘
+              │                                   │
+    ┌─────────▼─────────┐            ┌────────────▼────────────┐
+    │   Nutrition (4)   │            │  Ingredients (209)      │
+    │ [Cal, Fat, Carb,  │            │  [Multi-label Probs]    │
+    │     Protein]      │            │                         │
+    └───────────────────┘            └─────────────────────────┘
 ```
 
-### What It Does
+**Available Backbones (Official PyTorch/torchvision):**
+| Model | Parameters | ImageNet Acc@1 | Input Size |
+|-------|------------|----------------|------------|
+| `efficientnet_v2_s` | 21.5M | 84.2% | 384×384 |
+| `efficientnet_v2_m` | 54.1M | 85.1% | 480×480 |
+| `efficientnet_v2_l` | 118.5M | 85.8% | 480×480 |
 
-1. **Loads metadata** from all CSV files (nutrition values, ingredients, metadata)
-2. **Scans** imagery directories for RGB, depth, and side-angle images
-3. **Validates image integrity** using PIL (prevents training failures)
-4. **Generates multi-label targets** for ingredient classification (209 unique ingredients)
-5. **Copies valid images** to a flattened staging folder structure
-6. **Generates `aligned_metadata.csv`** with paths and target variables
-7. **Creates `ingredient_labels.json`** with vocabulary mapping for classification
-8. **Produces `dataset_statistics.md`** with comprehensive before/after analysis
+**Loss Function:** `Total = 1.0 × BCEWithLogitsLoss + 0.5 × MSELoss`
+
+**Metrics:**
+- Classification: F1-Score (Macro)
+- Regression: Mean Absolute Error (MAE)
 
 ---
 
-## Quickstart
+## 🚀 Quick Start
 
 ### Prerequisites
 
-- **Python 3.12+**
-- **[uv](https://docs.astral.sh/uv/)** (recommended) or pip
+- **Python 3.10+**
+- **NVIDIA GPU** with CUDA 12.x (recommended)
+- **[uv](https://docs.astral.sh/uv/)** package manager
 
-### Installation
+### 1. Installation
 
 ```bash
-# Clone the repository
-git clone https://github.com/<your-org>/carbotrackr-data-proc.git
+# Clone repository
+git clone https://github.com/ahleksu/carbotrackr-data-proc.git
 cd carbotrackr-data-proc
 
-# Install dependencies with uv
+# Install dependencies with uv (includes CUDA PyTorch)
 uv sync
 ```
 
-### Dataset Setup
+### 2. Data Preprocessing
 
-1. Download the [Nutrition5k dataset from Kaggle](https://www.kaggle.com/datasets/google-research-datasets/nutrition5k)
-2. Extract to the `archive/` directory:
-   ```
-   archive/
-   ├── imagery/
-   │   ├── realsense_overhead/
-   │   └── side_angles/
-   ├── dish_nutrition_values.csv
-   ├── dish_ingredients.csv
-   └── ingredients_metadata.csv
-   ```
-
-### Run the Pipeline
+Download the [Nutrition5k dataset](https://github.com/google-research-datasets/Nutrition5k) and extract to `archive/`, then run:
 
 ```bash
 uv run python main.py
 ```
 
-### Expected Output
+### 3. Train the Model
 
+```bash
+uv run python train.py
 ```
-============================================================
-] CarboTrackr Data Preprocessing Pipeline
-============================================================
 
-[1/6] Loading data sources...
-    - Nutrition records: 4,768
-    - Ingredient records: 27,225
-    - Unique ingredients: 209
-    - Overhead image folders: 3,490
-    - Side-angle image folders: 4,793
+Or with custom config:
 
-[2/6] Computing initial dataset statistics...
-[3/6] Building ingredient vocabulary for multi-label classification...
-    - Vocabulary size: 209 ingredients
-[4/6] Creating output directory structure...
-[5/6] Processing dishes and validating data integrity...
-Processing: 100%|████████████████████████████| 4768/4768 [03:26<00:00, 23.11it/s]
-[6/6] Saving outputs and generating statistics report...
+```bash
+uv run python train.py --config configs/config.yaml
+```
 
-============================================================
-] PREPROCESSING COMPLETE!
-============================================================
+### 4. Start Inference API
 
-  Original Records:     4,768
-  Valid Dishes:         2,628
-  Excluded:             2,140
-  Retention Rate:       55.1%
+```bash
+uv run uvicorn api.main:app --host 0.0.0.0 --port 8000
+```
 
-  Output Location:      ./processed_dataset
-  Statistics Report:    ./processed_dataset/dataset_statistics.md
-============================================================
+### 5. Monitor Training
+
+```bash
+uv run tensorboard --logdir=./logs
 ```
 
 ---
 
-## Output Structure
+## ⚙️ Configuration
 
+All hyperparameters are in [`configs/config.yaml`](configs/config.yaml):
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `batch_size` | 32 | Training batch size |
+| `learning_rate` | 1e-3 | Initial learning rate |
+| `max_epochs` | 100 | Maximum training epochs |
+| `num_workers` | 4 | DataLoader workers |
+| `precision` | 16-mixed | Mixed precision training |
+| `loss_weights.classification` | 1.0 | BCE loss weight |
+| `loss_weights.regression` | 0.5 | MSE loss weight |
+
+---
+
+## 📡 API Endpoints
+
+### `POST /predict/image`
+
+Predict ingredients and nutrition from a food image.
+
+**Request:**
+```bash
+curl -X POST "http://localhost:8000/predict/image" \
+  -H "Content-Type: multipart/form-data" \
+  -F "file=@food_image.jpg"
 ```
-processed_dataset/
-├── overhead/
-│   ├── rgb/                    # 2,628 overhead RGB images
-│   ├── depth_raw/              # 2,628 raw depth maps
-│   └── depth_color/            # 2,628 colorized depth images
-├── side_angles/
-│   ├── camera_A/               # 2,628 side-angle view A
-│   ├── camera_B/               # 2,628 side-angle view B
-│   ├── camera_C/               # 2,628 side-angle view C
-│   └── camera_D/               # 2,628 side-angle view D
-├── aligned_metadata.csv        # Master metadata with all paths & targets
-├── ingredient_labels.json      # Multi-label vocabulary mapping
-└── dataset_statistics.md       # Comprehensive statistics report
+
+**Response:**
+```json
+{
+  "dish": ["rice", "chicken", "broccoli"],
+  "nutrition": {
+    "calories": 350.5,
+    "fat": 12.3,
+    "carb": 45.2,
+    "protein": 28.1
+  },
+  "confidence_scores": {
+    "chicken": 0.92,
+    "rice": 0.88,
+    "broccoli": 0.76
+  }
+}
 ```
 
-### Output Files
+### `GET /health`
 
-| File | Description |
-|------|-------------|
-| `aligned_metadata.csv` | Contains nutrition values, image paths, and multi-label ingredient indices |
-| `ingredient_labels.json` | Maps ingredient names to indices for classification |
-| `dataset_statistics.md` | Before/after analysis with exclusion reasons |
+Health check endpoint for monitoring.
 
-### Target Variables
+### `GET /ingredients`
 
-**Regression Targets (Nutrition):**
-- `calories` - Total caloric content
-- `mass` - Total mass in grams
-- `fat` - Fat content in grams
-- `carb` - Carbohydrate content in grams
-- `protein` - Protein content in grams
-
-**Multi-Label Classification Targets (Ingredients):**
-- 194 unique ingredient classes in the final dataset
-- Binary vector encoding stored as index lists per dish
-- Full vocabulary mapping in `ingredient_labels.json`
+List all 209 supported ingredient classes.
 
 ---
 
-## Data Validation
+## 📊 Dataset Details
 
-The pipeline enforces strict validation, requiring **all** of the following for each dish:
-
-| Requirement | Description |
-|-------------|-------------|
-| Overhead RGB | `rgb.png` must exist and be valid |
-| Overhead Depth (raw) | `depth_raw.png` must exist and be valid |
-| Overhead Depth (color) | `depth_color.png` must exist and be valid |
-| Side-angle Camera A | `camera_Aframe001.jpeg` must exist and be valid |
-| Side-angle Camera B | `camera_Bframe001.jpeg` must exist and be valid |
-| Side-angle Camera C | `camera_Cframe001.jpeg` must exist and be valid |
-| Side-angle Camera D | `camera_Dframe001.jpeg` must exist and be valid |
-| Ingredient Data | Dish must have entries in `dish_ingredients.csv` |
-
-Dishes missing any requirement are excluded and logged in the statistics report.
+| Property | Value |
+|----------|-------|
+| **Source** | [Nutrition5k](https://github.com/google-research-datasets/Nutrition5k) |
+| **Total Samples** | 2,628 (after validation) |
+| **Train/Val/Test** | 80% / 10% / 10% |
+| **Image Size** | 224×224 (resized, native 384×384 for EfficientNetV2-S) |
+| **Ingredient Classes** | 209 |
+| **Nutrition Targets** | Calories, Fat, Carbs, Protein |
 
 ---
 
-## Dependencies
+## 🖥️ Hardware Requirements
 
-| Package   | Version  | Purpose                        |
-|-----------|----------|--------------------------------|
-| `pandas`  | ≥3.0.0   | Metadata processing            |
-| `pillow`  | ≥12.1.0  | Image validation               |
-| `numpy`   | ≥2.0.0   | Array operations               |
-| `boto3`   | ≥1.42.39 | AWS SDK (for future S3 upload) |
-| `tqdm`    | ≥4.67.2  | Progress bars                  |
+**Tested Configuration:**
+- Intel Core i7 (11th Gen)
+- 32GB RAM
+- NVIDIA GeForce RTX 3060 Laptop GPU
+- CUDA 12.4
 
----
-
-## Next Steps
-
-After running this pipeline:
-
-1. **Upload to S3** — Stage `processed_dataset/` to your training bucket
-2. **Generate Training Manifest** — Create SageMaker-compatible manifest from `aligned_metadata.csv`
-3. **Launch Training Job** — Train EfficientNetV2-B0 with multi-head architecture:
-   - **Head 1:** Multi-label classification for ingredient identification
-   - **Head 2:** Regression for nutritional value prediction
+**Optimizations:**
+- Mixed precision training (FP16)
+- `pin_memory=True` for faster GPU transfers
+- `num_workers=4` for parallel data loading
+- Persistent workers to reduce startup overhead
 
 ---
 
-## Project Constraints
+## 📚 References
 
-| Constraint         | Value                                  |
-|--------------------|----------------------------------------|
-| **Model**          | EfficientNetV2-B0 (ImageNet pretrained)|
-| **Training**       | Transfer learning only                 |
-| **Platform**       | AWS SageMaker (Managed Spot)           |
-| **Timeline**       | 2 weeks total                          |
-| **Inference**      | Serverless (where applicable)          |
+- Tan, M., & Le, Q. (2021). *EfficientNetV2: Smaller Models and Faster Training.* ICML.
+- Thames, Q., et al. (2021). *Nutrition5k: Towards Automatic Nutritional Understanding of Generic Food.* CVPR.
+- PyTorch EfficientNetV2 Documentation: https://pytorch.org/vision/main/models/efficientnetv2.html
 
 ---
 
-## License
+## 📄 License
 
 This project is for educational and research purposes. The Nutrition5k dataset is provided by Google Research under its respective license.

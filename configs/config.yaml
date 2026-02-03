@@ -1,0 +1,79 @@
+# =============================================================================
+# CarboTrackr Training Configuration
+# =============================================================================
+# Hardware Target: Intel i7 (11th Gen), 32GB RAM, NVIDIA RTX GPU
+# Model: EfficientNetV2-B0 Multi-Head Network
+# =============================================================================
+
+# Data Configuration
+data:
+  root_dir: "./processed_dataset"
+  metadata_file: "aligned_metadata.csv"
+  labels_file: "ingredient_labels.json"
+  image_column: "overhead_rgb"
+  num_classes: 209  # Number of ingredient classes
+  image_size: 224   # EfficientNetV2 standard input size
+
+# Training Configuration
+training:
+  batch_size: 32
+  learning_rate: 1.0e-3
+  weight_decay: 1.0e-5
+  max_epochs: 100
+  early_stopping_patience: 15
+  seed: 42
+
+# Hardware Optimization
+hardware:
+  num_workers: 4        # Optimal for i7 11th Gen
+  pin_memory: true      # Faster CPU-GPU transfers
+  precision: "16-mixed" # Mixed precision for VRAM efficiency
+  accelerator: "auto"   # Auto-detect GPU
+  devices: 1
+
+# Data Splits (Train/Val/Test)
+splits:
+  train: 0.80
+  val: 0.10
+  test: 0.10
+
+# Loss Function Weights
+loss_weights:
+  classification: 1.0   # BCEWithLogitsLoss weight
+  regression: 0.5       # MSELoss weight
+
+# Model Configuration
+model:
+  backbone: "efficientnet_v2_s"  # Official PyTorch/torchvision model
+  pretrained: true
+  dropout_rate: 0.3
+  num_nutrition_outputs: 4  # [calories, fat, carb, protein]
+
+# Augmentation (Albumentations)
+augmentation:
+  train:
+    resize: 224
+    shift_limit: 0.1
+    scale_limit: 0.1
+    rotate_limit: 15
+    horizontal_flip_prob: 0.5
+    brightness_limit: 0.2
+    contrast_limit: 0.2
+  val:
+    resize: 224
+
+# Normalization (ImageNet statistics)
+normalization:
+  mean: [0.485, 0.456, 0.406]
+  std: [0.229, 0.224, 0.225]
+
+# Output Paths
+output:
+  checkpoints_dir: "./checkpoints"
+  logs_dir: "./logs"
+  model_name: "carbonet"
+
+# Inference Configuration
+inference:
+  classification_threshold: 0.5
+  model_checkpoint: "./checkpoints/carbonet-best.ckpt"
