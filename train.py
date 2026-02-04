@@ -1,7 +1,12 @@
 """
-CarboTrackr Training Script v2.0
+CarboTrackr Training Script v3.0
 ================================
 Production training pipeline using PyTorch Lightning.
+
+Key Changes v3.0:
+    - Decoupled training: Train classification and regression models SEPARATELY
+    - --mode argument: 'classification', 'regression', or 'combined' (legacy)
+    - Solves "Regression Bully" problem
 
 Key Changes v2.0:
     - EfficientNetV2-B0 via timm (7.1M params, thesis-aligned)
@@ -11,7 +16,14 @@ Key Changes v2.0:
     - Label smoothing support
 
 Usage:
-    python train.py
+    # Train classification model (ingredients)
+    python train.py --mode classification
+    
+    # Train regression model (nutrition)
+    python train.py --mode regression
+    
+    # Train combined model (legacy, multi-task)
+    python train.py --mode combined
     python train.py --config configs/config.yaml
 
 Hardware Target: Intel i7 (11th Gen), 32GB RAM, NVIDIA RTX GPU
@@ -35,7 +47,7 @@ from pytorch_lightning.callbacks import (
 from pytorch_lightning.loggers import TensorBoardLogger
 
 from src.dataset import Nutrition5kDataModule
-from src.model import CarboNet
+from src.model import CarboNet, CarboNetClassifier, CarboNetRegressor
 
 
 def load_config(config_path: str | Path) -> dict:
@@ -44,12 +56,13 @@ def load_config(config_path: str | Path) -> dict:
         return yaml.safe_load(f)
 
 
-def train(config_path: str = "configs/config.yaml") -> None:
+def train(config_path: str = "configs/config.yaml", mode: str = "combined") -> None:
     """
     Main training function.
     
     Args:
         config_path: Path to YAML configuration file
+        mode: Training mode - 'classification', 'regression', or 'combined'
     """
     # =========================================================================
     # Load Configuration
@@ -80,7 +93,7 @@ def train(config_path: str = "configs/config.yaml") -> None:
     # Initialize DataModule (with MixUp support)
     # =========================================================================
     print("=" * 60)
-    print("CarboTrackr Training Pipeline v2.0")
+    print(f"CarboTrackr Training Pipeline v3.0 - Mode: {mode.upper()}")
     print("=" * 60)
     
     # Get MixUp alpha from augmentation config
@@ -105,45 +118,81 @@ def train(config_path: str = "configs/config.yaml") -> None:
     datamodule.setup()
     
     # =========================================================================
-    # Initialize Model (EfficientNetV2-B0 with Focal Loss)
+    # Initialize Model Based on Mode
     # =========================================================================
-    model = CarboNet(
-        num_classes=datamodule.num_classes,
-        num_nutrients=model_config.get("num_nutrition_outputs", 4),
-        backbone_name=model_config.get("backbone", "tf_efficientnetv2_b0"),
-        pretrained=model_config.get("pretrained", True),
-        dropout_rate=model_config.get("dropout_rate", 0.2),
-        learning_rate=training_config.get("learning_rate", 1e-3),
-        weight_decay=training_config.get("weight_decay", 1e-5),
-        loss_weights={
-            "classification": loss_config.get("classification", 50.0),  # AGGRESSIVE
-            "regression": loss_config.get("regression", 1.0)
-        },
-        # New v2.0 options
-        use_focal_loss=model_config.get("use_focal_loss", True),
-        focal_gamma=model_config.get("focal_gamma", 2.0),
-        label_smoothing=model_config.get("label_smoothing", 0.0),  # DISABLED
-        pos_weight=model_config.get("pos_weight", 10.0),  # Class imbalance weight
-    )
+    if mode == "classification":
+        # Decoupled Classification Model (Ingredients)
+        model = CarboNetClassifier(
+            num_ingredients=datamodule.num_classes,
+            backbone_name=model_config.get("backbone", "tf_efficientnetv2_b0"),
+            pretrained=model_config.get("pretrained", True),
+            dropout_rate=model_config.get("dropout_rate", 0.2),
+            learning_rate=training_config.get("learning_rate", 1e-3),
+            pos_weight=model_config.get("pos_weight", 10.0),
+            use_focal_loss=model_config.get("use_focal_loss", True),
+            focal_gamma=model_config.get("focal_gamma", 2.0),
+        )
+        model_name = output_config.get("model_name", "carbonet") + "-classifier"
+        monitor_metric = "val/f1_macro"
+        monitor_mode = "max"
+        
+    elif mode == "regression":
+        # Decoupled Regression Model (Nutrition)
+        model = CarboNetRegressor(
+            num_nutrients=model_config.get("num_nutrition_outputs", 4),
+            backbone_name=model_config.get("backbone", "tf_efficientnetv2_b0"),
+            pretrained=model_config.get("pretrained", True),
+            dropout_rate=model_config.get("dropout_rate", 0.2),
+            learning_rate=training_config.get("learning_rate", 1e-3),
+        )
+        model_name = output_config.get("model_name", "carbonet") + "-regressor"
+        monitor_metric = "val/mae"  # Monitor MAE for best model (task-specific)
+        monitor_mode = "min"
+        
+    else:  # combined (legacy multi-task)
+        model = CarboNet(
+            num_classes=datamodule.num_classes,
+            num_nutrients=model_config.get("num_nutrition_outputs", 4),
+            backbone_name=model_config.get("backbone", "tf_efficientnetv2_b0"),
+            pretrained=model_config.get("pretrained", True),
+            dropout_rate=model_config.get("dropout_rate", 0.2),
+            learning_rate=training_config.get("learning_rate", 1e-3),
+            weight_decay=training_config.get("weight_decay", 1e-5),
+            loss_weights={
+                "classification": loss_config.get("classification", 50.0),
+                "regression": loss_config.get("regression", 1.0)
+            },
+            use_focal_loss=model_config.get("use_focal_loss", True),
+            focal_gamma=model_config.get("focal_gamma", 2.0),
+            label_smoothing=model_config.get("label_smoothing", 0.0),
+            pos_weight=model_config.get("pos_weight", 10.0),
+        )
+        model_name = output_config.get("model_name", "carbonet")
+        monitor_metric = "val/f1_macro"
+        monitor_mode = "max"
     
     print(f"\nModel Configuration:")
+    print(f"  - Mode: {mode}")
     print(f"  - Backbone: {model_config.get('backbone', 'tf_efficientnetv2_b0')}")
     print(f"  - Num Classes: {datamodule.num_classes}")
     print(f"  - Learning Rate: {training_config.get('learning_rate', 3e-4)}")
     print(f"  - Batch Size: {training_config.get('batch_size', 32)}")
     print(f"  - Precision: {hardware_config.get('precision', '16-mixed')}")
-    print(f"  - MixUp Alpha: {mixup_alpha}")
-    print(f"  - Focal Loss: {model_config.get('use_focal_loss', True)}")
-    print(f"  - Label Smoothing: {model_config.get('label_smoothing', 0.1)}")
-    print(f"  - Classification Weight: {loss_config.get('classification', 20.0)}x")
-    print(f"  - Pos Weight: {model_config.get('pos_weight', 8.0)}")
-    print(f"  - Dropout Rate: {model_config.get('dropout_rate', 0.3)}")
+    if mode == "classification":
+        print(f"  - Pos Weight: {model_config.get('pos_weight', 10.0)}")
+        print(f"  - Focal Loss: {model_config.get('use_focal_loss', True)}")
+    elif mode == "combined":
+        print(f"  - MixUp Alpha: {mixup_alpha}")
+        print(f"  - Focal Loss: {model_config.get('use_focal_loss', True)}")
+        print(f"  - Label Smoothing: {model_config.get('label_smoothing', 0.1)}")
+        print(f"  - Classification Weight: {loss_config.get('classification', 20.0)}x")
+        print(f"  - Pos Weight: {model_config.get('pos_weight', 8.0)}")
+        print(f"  - Dropout Rate: {model_config.get('dropout_rate', 0.3)}")
     
     # =========================================================================
     # Callbacks
     # =========================================================================
-    model_name = output_config.get("model_name", "carbonet")
-    
+    # Checkpoint by validation loss (save top 3)
     checkpoint_callback = ModelCheckpoint(
         dirpath=checkpoints_dir,
         filename=f"{model_name}-{{epoch:02d}}-{{val/loss:.4f}}",
@@ -151,17 +200,19 @@ def train(config_path: str = "configs/config.yaml") -> None:
         mode="min",
         save_top_k=3,
         save_last=True,
-        verbose=True
+        verbose=True,
+        auto_insert_metric_name=False  # Unique state_key
     )
     
-    # Save best model with fixed name for easy loading
+    # Save best model by primary metric with fixed name for easy loading
     best_checkpoint_callback = ModelCheckpoint(
         dirpath=checkpoints_dir,
         filename=f"{model_name}-best",
-        monitor="val/f1_macro",
-        mode="max",
+        monitor=monitor_metric,
+        mode=monitor_mode,
         save_top_k=1,
-        verbose=True
+        verbose=True,
+        auto_insert_metric_name=False  # Unique state_key
     )
     
     early_stop_callback = EarlyStopping(
@@ -233,12 +284,21 @@ def train(config_path: str = "configs/config.yaml") -> None:
     print(f"\nCheckpoints saved to: {checkpoints_dir}")
     print(f"TensorBoard logs: {logs_dir}")
     print(f"\nBest model: {checkpoints_dir / f'{model_name}-best.ckpt'}")
-    print("\nKey v2.0 Improvements Applied:")
-    print("  ✓ EfficientNetV2-B0 (7.1M params - thesis aligned)")
-    print("  ✓ Focal Loss for class imbalance")
-    print("  ✓ MixUp augmentation for small dataset")
-    print("  ✓ Gradient clipping for stability")
-    print("  ✓ Label smoothing regularization")
+    
+    if mode == "classification":
+        print("\n✓ Classification Model (Ingredients) Trained!")
+        print("  Next: Train regression model with --mode regression")
+    elif mode == "regression":
+        print("\n✓ Regression Model (Nutrition) Trained!")
+        print("  Next: Update API to load both models")
+    else:
+        print("\nKey v2.0 Improvements Applied:")
+        print("  ✓ EfficientNetV2-B0 (7.1M params - thesis aligned)")
+        print("  ✓ Focal Loss for class imbalance")
+        print("  ✓ MixUp augmentation for small dataset")
+        print("  ✓ Gradient clipping for stability")
+        print("  ✓ Label smoothing regularization")
+    
     print("\nTo view training logs:")
     print(f"  tensorboard --logdir={logs_dir}")
     print("\nTo start the API server:")
@@ -256,9 +316,16 @@ def main():
         default="configs/config.yaml",
         help="Path to configuration YAML file"
     )
+    parser.add_argument(
+        "--mode",
+        type=str,
+        default="combined",
+        choices=["classification", "regression", "combined"],
+        help="Training mode: 'classification' (ingredients only), 'regression' (nutrition only), or 'combined' (legacy multi-task)"
+    )
     
     args = parser.parse_args()
-    train(args.config)
+    train(args.config, args.mode)
 
 
 if __name__ == "__main__":

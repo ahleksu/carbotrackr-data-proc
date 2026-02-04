@@ -13,6 +13,11 @@ Key Architecture Changes (v2.0):
     - Added Focal Loss for handling 209-class imbalanced multi-label problem
     - Added Huber Loss for regression robustness
 
+Decoupled Architecture (v3.0):
+    - CarboNetClassifier: Dedicated ingredient classification model
+    - CarboNetRegressor: Dedicated nutrition regression model
+    - Solves "Regression Bully" problem where regression loss dominates training
+
 Reference:
     Tan, M., & Le, Q. (2021). EfficientNetV2: Smaller Models and Faster Training. ICML.
     timm library: https://github.com/huggingface/pytorch-image-models
@@ -568,5 +573,444 @@ class CarboNet(pl.LightningModule):
                 "interval": "epoch",
                 "frequency": 1,
                 "monitor": "val/loss"
+            }
+        }
+
+
+# =============================================================================
+# Decoupled Models (v3.0) - Solves "Regression Bully" Problem
+# =============================================================================
+
+class CarboNetClassifier(pl.LightningModule):
+    """
+    Dedicated ingredient classification model.
+    
+    Decoupled from regression to prevent loss interference.
+    Uses EfficientNetV2-B0 backbone with Focal Loss for class imbalance.
+    
+    Args:
+        num_ingredients: Number of ingredient classes (default: 209)
+        backbone_name: timm model name (default: 'tf_efficientnetv2_b0')
+        pretrained: Load ImageNet pretrained weights (default: True)
+        dropout_rate: Dropout probability (default: 0.2)
+        learning_rate: Initial learning rate (default: 1e-3)
+        pos_weight: Weight for positive class (handles class imbalance)
+        use_focal_loss: Use Focal Loss instead of BCE (default: True)
+        focal_gamma: Focal loss gamma parameter (default: 2.0)
+    """
+    
+    def __init__(
+        self,
+        num_ingredients: int = 209,
+        backbone_name: str = "tf_efficientnetv2_b0",
+        pretrained: bool = True,
+        dropout_rate: float = 0.2,
+        learning_rate: float = 1e-3,
+        pos_weight: float = 10.0,
+        use_focal_loss: bool = True,
+        focal_gamma: float = 2.0,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+        
+        self.num_ingredients = num_ingredients
+        self.use_focal_loss = use_focal_loss
+        self.pos_weight_value = pos_weight
+        
+        # =====================================================================
+        # Backbone: EfficientNetV2-B0 via timm
+        # =====================================================================
+        if backbone_name not in BACKBONE_CONFIG:
+            raise ValueError(
+                f"Unknown backbone: {backbone_name}. "
+                f"Available: {list(BACKBONE_CONFIG.keys())}"
+            )
+        
+        config = BACKBONE_CONFIG[backbone_name]
+        
+        self.backbone = timm.create_model(
+            config["model_name"],
+            pretrained=pretrained,
+            num_classes=0,
+            global_pool='',
+        )
+        
+        # Dynamic feature dimension detection
+        with torch.no_grad():
+            dummy_input = torch.randn(1, 3, 224, 224)
+            features = self.backbone(dummy_input)
+            if isinstance(features, (tuple, list)):
+                features = features[-1]
+            self.feature_dim = features.shape[1]
+        
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        
+        # =====================================================================
+        # Classification Head
+        # =====================================================================
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(self.feature_dim, 512),
+            nn.SiLU(inplace=True),
+            nn.BatchNorm1d(512),
+            nn.Dropout(dropout_rate / 2),
+            nn.Linear(512, 256),
+            nn.SiLU(inplace=True),
+            nn.Linear(256, num_ingredients)
+        )
+        
+        # =====================================================================
+        # Loss Function
+        # =====================================================================
+        if use_focal_loss:
+            self.loss_fn = FocalLoss(
+                alpha=0.25,
+                gamma=focal_gamma,
+                pos_weight=pos_weight,
+                num_classes=num_ingredients
+            )
+        else:
+            pos_weight_tensor = torch.ones(num_ingredients) * pos_weight
+            self.register_buffer('bce_pos_weight', pos_weight_tensor)
+            self.loss_fn = None
+        
+        # =====================================================================
+        # Metrics
+        # =====================================================================
+        self.train_f1 = MultilabelF1Score(
+            num_labels=num_ingredients, average="macro", threshold=0.5
+        )
+        self.val_f1 = MultilabelF1Score(
+            num_labels=num_ingredients, average="macro", threshold=0.5
+        )
+        self.test_f1 = MultilabelF1Score(
+            num_labels=num_ingredients, average="macro", threshold=0.5
+        )
+        
+        self._init_weights()
+        
+        # Log model info
+        num_params = sum(p.numel() for p in self.parameters())
+        print(f"{'='*60}")
+        print(f"CarboNetClassifier - Decoupled Ingredient Model")
+        print(f"{'='*60}")
+        print(f"Backbone: {config['model_name']}")
+        print(f"Parameters: {num_params:,} (~{num_params/1e6:.1f}M)")
+        print(f"Num Ingredients: {num_ingredients}")
+        print(f"Pos Weight: {pos_weight}")
+        print(f"Focal Loss: {use_focal_loss}")
+        print(f"{'='*60}")
+    
+    def _init_weights(self) -> None:
+        """Initialize head weights."""
+        for layer in self.head:
+            if isinstance(layer, nn.Linear):
+                nn.init.kaiming_normal_(layer.weight, mode="fan_out", nonlinearity="relu")
+                if layer.bias is not None:
+                    nn.init.zeros_(layer.bias)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass returning logits."""
+        features = self.backbone(x)
+        if isinstance(features, (tuple, list)):
+            features = features[-1]
+        pooled = self.avgpool(features)
+        return self.head(pooled)
+    
+    def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
+        """Return probabilities instead of logits."""
+        return torch.sigmoid(self.forward(x))
+    
+    def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['ingredients']
+        
+        logits = self(images)
+        
+        if self.use_focal_loss:
+            loss = self.loss_fn(logits, targets)
+        else:
+            loss = F.binary_cross_entropy_with_logits(
+                logits, targets, pos_weight=self.bce_pos_weight
+            )
+        
+        # Update metrics
+        probs = torch.sigmoid(logits)
+        self.train_f1.update(probs, targets.int())
+        
+        batch_size = images.size(0)
+        self.log('train/loss', loss, prog_bar=True, batch_size=batch_size)
+        
+        return loss
+    
+    def on_train_epoch_end(self) -> None:
+        self.log('train/f1_macro', self.train_f1.compute(), prog_bar=True)
+        self.train_f1.reset()
+    
+    def validation_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['ingredients']
+        
+        logits = self(images)
+        
+        if self.use_focal_loss:
+            loss = self.loss_fn(logits, targets)
+        else:
+            loss = F.binary_cross_entropy_with_logits(
+                logits, targets, pos_weight=self.bce_pos_weight
+            )
+        
+        probs = torch.sigmoid(logits)
+        self.val_f1.update(probs, targets.int())
+        
+        batch_size = images.size(0)
+        self.log('val/loss', loss, prog_bar=True, batch_size=batch_size)
+        
+        return loss
+    
+    def on_validation_epoch_end(self) -> None:
+        self.log('val/f1_macro', self.val_f1.compute(), prog_bar=True)
+        self.val_f1.reset()
+    
+    def test_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['ingredients']
+        
+        logits = self(images)
+        
+        if self.use_focal_loss:
+            loss = self.loss_fn(logits, targets)
+        else:
+            loss = F.binary_cross_entropy_with_logits(
+                logits, targets, pos_weight=self.bce_pos_weight
+            )
+        
+        probs = torch.sigmoid(logits)
+        self.test_f1.update(probs, targets.int())
+        
+        batch_size = images.size(0)
+        self.log('test/loss', loss, batch_size=batch_size)
+        
+        return loss
+    
+    def on_test_epoch_end(self) -> None:
+        self.log('test/f1_macro', self.test_f1.compute())
+        self.test_f1.reset()
+    
+    def configure_optimizers(self) -> dict:
+        optimizer = torch.optim.AdamW(
+            self.parameters(),
+            lr=self.hparams.learning_rate,
+            weight_decay=1e-4
+        )
+        
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=self.trainer.max_epochs if self.trainer else 100,
+            eta_min=1e-7
+        )
+        
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {
+                "scheduler": scheduler,
+                "interval": "epoch",
+                "frequency": 1,
+            }
+        }
+
+
+class CarboNetRegressor(pl.LightningModule):
+    """
+    Dedicated nutrition regression model.
+    
+    Decoupled from classification to prevent loss interference.
+    Uses EfficientNetV2-B0 backbone with Huber Loss for robustness.
+    
+    Args:
+        num_nutrients: Number of nutrition outputs (default: 4 - Cal, Fat, Carb, Protein)
+        backbone_name: timm model name (default: 'tf_efficientnetv2_b0')
+        pretrained: Load ImageNet pretrained weights (default: True)
+        dropout_rate: Dropout probability (default: 0.2)
+        learning_rate: Initial learning rate (default: 1e-3)
+    """
+    
+    def __init__(
+        self,
+        num_nutrients: int = 4,
+        backbone_name: str = "tf_efficientnetv2_b0",
+        pretrained: bool = True,
+        dropout_rate: float = 0.2,
+        learning_rate: float = 1e-3,
+    ) -> None:
+        super().__init__()
+        self.save_hyperparameters()
+        
+        self.num_nutrients = num_nutrients
+        
+        # =====================================================================
+        # Backbone: EfficientNetV2-B0 via timm
+        # =====================================================================
+        if backbone_name not in BACKBONE_CONFIG:
+            raise ValueError(
+                f"Unknown backbone: {backbone_name}. "
+                f"Available: {list(BACKBONE_CONFIG.keys())}"
+            )
+        
+        config = BACKBONE_CONFIG[backbone_name]
+        
+        self.backbone = timm.create_model(
+            config["model_name"],
+            pretrained=pretrained,
+            num_classes=0,
+            global_pool='',
+        )
+        
+        # Dynamic feature dimension detection
+        with torch.no_grad():
+            dummy_input = torch.randn(1, 3, 224, 224)
+            features = self.backbone(dummy_input)
+            if isinstance(features, (tuple, list)):
+                features = features[-1]
+            self.feature_dim = features.shape[1]
+        
+        self.avgpool = nn.AdaptiveAvgPool2d(1)
+        
+        # =====================================================================
+        # Regression Head
+        # =====================================================================
+        self.head = nn.Sequential(
+            nn.Flatten(),
+            nn.Dropout(dropout_rate),
+            nn.Linear(self.feature_dim, 256),
+            nn.SiLU(inplace=True),
+            nn.BatchNorm1d(256),
+            nn.Linear(256, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, num_nutrients),
+            # No activation - outputs are normalized values
+        )
+        
+        # =====================================================================
+        # Loss Function
+        # =====================================================================
+        self.loss_fn = nn.HuberLoss(delta=10.0)
+        
+        # =====================================================================
+        # Metrics
+        # =====================================================================
+        self.train_mae = MeanAbsoluteError()
+        self.val_mae = MeanAbsoluteError()
+        self.test_mae = MeanAbsoluteError()
+        
+        self._init_weights()
+        
+        # Log model info
+        num_params = sum(p.numel() for p in self.parameters())
+        print(f"{'='*60}")
+        print(f"CarboNetRegressor - Decoupled Nutrition Model")
+        print(f"{'='*60}")
+        print(f"Backbone: {config['model_name']}")
+        print(f"Parameters: {num_params:,} (~{num_params/1e6:.1f}M)")
+        print(f"Num Nutrients: {num_nutrients}")
+        print(f"{'='*60}")
+    
+    def _init_weights(self) -> None:
+        """Initialize head weights."""
+        for layer in self.head:
+            if isinstance(layer, nn.Linear):
+                nn.init.kaiming_normal_(layer.weight, mode="fan_out", nonlinearity="relu")
+                if layer.bias is not None:
+                    nn.init.zeros_(layer.bias)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass returning nutrient predictions."""
+        features = self.backbone(x)
+        if isinstance(features, (tuple, list)):
+            features = features[-1]
+        pooled = self.avgpool(features)
+        return self.head(pooled)
+    
+    def training_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['nutrients']
+        
+        preds = self(images)
+        loss = self.loss_fn(preds, targets)
+        
+        self.train_mae.update(preds, targets)
+        
+        batch_size = images.size(0)
+        self.log('train/loss', loss, prog_bar=True, batch_size=batch_size)
+        
+        return loss
+    
+    def on_train_epoch_end(self) -> None:
+        self.log('train/mae', self.train_mae.compute(), prog_bar=True)
+        self.train_mae.reset()
+    
+    def validation_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['nutrients']
+        
+        preds = self(images)
+        loss = self.loss_fn(preds, targets)
+        
+        self.val_mae.update(preds, targets)
+        
+        # Un-normalize for readable logs (assuming calories normalized by 2000)
+        # Normalization factors from dataset: cal/2000, fat/100, carb/300, protein/150
+        pred_cal = preds[:, 0] * 2000.0
+        true_cal = targets[:, 0] * 2000.0
+        cal_error = torch.abs(pred_cal - true_cal).mean()
+        
+        batch_size = images.size(0)
+        self.log('val/loss', loss, prog_bar=True, batch_size=batch_size)
+        self.log('val/mae_calories', cal_error, prog_bar=True, batch_size=batch_size)
+        
+        return loss
+    
+    def on_validation_epoch_end(self) -> None:
+        self.log('val/mae', self.val_mae.compute(), prog_bar=True)
+        self.val_mae.reset()
+    
+    def test_step(self, batch: dict, batch_idx: int) -> torch.Tensor:
+        images = batch['image']
+        targets = batch['nutrients']
+        
+        preds = self(images)
+        loss = self.loss_fn(preds, targets)
+        
+        self.test_mae.update(preds, targets)
+        
+        batch_size = images.size(0)
+        self.log('test/loss', loss, batch_size=batch_size)
+        
+        return loss
+    
+    def on_test_epoch_end(self) -> None:
+        self.log('test/mae', self.test_mae.compute())
+        self.test_mae.reset()
+    
+    def configure_optimizers(self) -> dict:
+        optimizer = torch.optim.AdamW(
+            self.parameters(),
+            lr=self.hparams.learning_rate,
+            weight_decay=1e-4
+        )
+        
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer,
+            T_max=self.trainer.max_epochs if self.trainer else 100,
+            eta_min=1e-7
+        )
+        
+        return {
+            "optimizer": optimizer,
+            "lr_scheduler": {
+                "scheduler": scheduler,
+                "interval": "epoch",
+                "frequency": 1,
             }
         }

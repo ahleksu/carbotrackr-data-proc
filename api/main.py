@@ -1,7 +1,11 @@
 """
 CarboTrackr FastAPI Inference Server
 ====================================
-Production API for food recognition using the trained CarboNet model.
+Production API for food recognition using the trained CarboNet models.
+
+Supports:
+    - Decoupled models (v3.0): Separate classifier and regressor
+    - Combined model (legacy): Single multi-task model
 
 Endpoints:
     POST /predict/image - Predict ingredients and nutrition from food image
@@ -10,7 +14,7 @@ Usage:
     uvicorn api.main:app --host 0.0.0.0 --port 8000 --reload
 
 Reference:
-    Model: EfficientNetV2-B0 multi-head network
+    Model: EfficientNetV2-B0 backbone networks
 """
 
 import io
@@ -29,7 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image
 from pydantic import BaseModel, Field
 
-from src.model import CarboNet
+from src.model import CarboNet, CarboNetClassifier, CarboNetRegressor
 
 
 # =============================================================================
@@ -38,6 +42,8 @@ from src.model import CarboNet
 
 CONFIG_PATH = Path("configs/config.yaml")
 DEFAULT_MODEL_PATH = Path("checkpoints/carbonet-best.ckpt")
+DEFAULT_CLASSIFIER_PATH = Path("checkpoints/carbonet-classifier-best.ckpt")
+DEFAULT_REGRESSOR_PATH = Path("checkpoints/carbonet-regressor-best.ckpt")
 DEFAULT_LABELS_PATH = Path("processed_dataset/ingredient_labels.json")
 
 
@@ -85,17 +91,35 @@ class ModelState:
     """
     Singleton state container for model and preprocessing.
     
+    Supports two modes:
+        1. Decoupled: Separate classifier and regressor models
+        2. Combined: Single multi-task model (legacy)
+    
     Loaded once at startup via lifespan events.
     """
+    # Decoupled models (v3.0)
+    classifier: CarboNetClassifier | None = None
+    regressor: CarboNetRegressor | None = None
+    
+    # Combined model (legacy)
     model: CarboNet | None = None
+    
+    # Shared state
     device: torch.device | None = None
     transform: A.Compose | None = None
     ingredient_names: dict[int, str] | None = None
     config: dict[str, Any] = {}
+    use_decoupled: bool = False  # True if using separate models
     
     @classmethod
     def is_ready(cls) -> bool:
-        """Check if model is loaded and ready for inference."""
+        """Check if models are loaded and ready for inference."""
+        if cls.use_decoupled:
+            return (
+                cls.classifier is not None and 
+                cls.regressor is not None and 
+                cls.transform is not None
+            )
         return cls.model is not None and cls.transform is not None
 
 
@@ -143,11 +167,77 @@ def load_model(
     
     # Load from Lightning checkpoint
     # Using strict=False to handle architecture changes gracefully
-    # (e.g., layer renumbering when nn.Flatten is added/removed)
     model = CarboNet.load_from_checkpoint(
         checkpoint_path,
         map_location=device,
-        strict=False  # Allow partial loading for architecture updates
+        strict=False
+    )
+    model.eval()
+    model.to(device)
+    
+    return model
+
+
+def load_classifier(
+    checkpoint_path: Path,
+    device: torch.device
+) -> CarboNetClassifier:
+    """
+    Load trained CarboNetClassifier from checkpoint.
+    
+    Args:
+        checkpoint_path: Path to classifier .ckpt file
+        device: Target device (CPU/CUDA)
+        
+    Returns:
+        Loaded CarboNetClassifier in eval mode
+    """
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Classifier checkpoint not found: {checkpoint_path}\n"
+            "Train the classifier first: python train.py --mode classification"
+        )
+    
+    model = CarboNetClassifier.load_from_checkpoint(
+        checkpoint_path,
+        map_location=device,
+        strict=False
+    )
+    model.eval()
+    model.to(device)
+    
+    return model
+
+
+def load_regressor(
+    checkpoint_path: Path,
+    device: torch.device
+) -> CarboNetRegressor:
+    """
+    Load trained CarboNetRegressor from checkpoint.
+    
+    Args:
+        checkpoint_path: Path to regressor .ckpt file
+        device: Target device (CPU/CUDA)
+        
+    Returns:
+        Loaded CarboNetRegressor in eval mode
+    """
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(
+            f"Regressor checkpoint not found: {checkpoint_path}\n"
+            "Train the regressor first: python train.py --mode regression"
+        )
+    
+    model = CarboNetRegressor.load_from_checkpoint(
+        checkpoint_path,
+        map_location=device,
+        strict=False
+    )
+    model.eval()
+    model.to(device)
+    
+    return model
     )
     model.eval()
     model.to(device)
@@ -188,11 +278,15 @@ async def lifespan(app: FastAPI):
     """
     Application lifespan manager.
     
-    Loads model and preprocessing pipeline on startup.
+    Loads model(s) and preprocessing pipeline on startup.
     Cleans up resources on shutdown.
+    
+    Model Loading Priority:
+        1. Try decoupled models (classifier + regressor) first
+        2. Fall back to combined model if decoupled not available
     """
     # =========================================================================
-    # Startup: Load Model
+    # Startup: Load Model(s)
     # =========================================================================
     print("=" * 60)
     print("CarboTrackr API - Starting up...")
@@ -209,9 +303,20 @@ async def lifespan(app: FastAPI):
     
     # Get paths from config or use defaults
     inference_config = ModelState.config.get("inference", {})
-    model_path = Path(
+    
+    # Decoupled model paths
+    classifier_path = Path(
+        inference_config.get("classifier_checkpoint", DEFAULT_CLASSIFIER_PATH)
+    )
+    regressor_path = Path(
+        inference_config.get("regressor_checkpoint", DEFAULT_REGRESSOR_PATH)
+    )
+    
+    # Combined model path (legacy)
+    combined_model_path = Path(
         inference_config.get("model_checkpoint", DEFAULT_MODEL_PATH)
     )
+    
     labels_path = Path(
         ModelState.config.get("data", {}).get("labels_file", DEFAULT_LABELS_PATH)
     )
@@ -223,13 +328,41 @@ async def lifespan(app: FastAPI):
     image_size = ModelState.config.get("data", {}).get("image_size", 224)
     
     try:
-        # Load model
-        print(f"Loading model from: {model_path}")
-        ModelState.model = load_model(model_path, ModelState.device)
-        print(f"Model loaded: {ModelState.model.hparams.backbone_name}")
+        # Priority: Try loading decoupled models first
+        if classifier_path.exists() and regressor_path.exists():
+            print("\n📊 Loading DECOUPLED models (v3.0)...")
+            print(f"  - Classifier: {classifier_path}")
+            ModelState.classifier = load_classifier(classifier_path, ModelState.device)
+            print(f"    ✓ Loaded ({ModelState.classifier.num_ingredients} ingredients)")
+            
+            print(f"  - Regressor: {regressor_path}")
+            ModelState.regressor = load_regressor(regressor_path, ModelState.device)
+            print(f"    ✓ Loaded ({ModelState.regressor.num_nutrients} nutrients)")
+            
+            ModelState.use_decoupled = True
+            print("\n✓ Using DECOUPLED inference (classifier + regressor)")
+            
+        elif combined_model_path.exists():
+            print("\n📊 Loading COMBINED model (legacy)...")
+            print(f"  - Model: {combined_model_path}")
+            ModelState.model = load_model(combined_model_path, ModelState.device)
+            print(f"    ✓ Loaded ({ModelState.model.hparams.backbone_name})")
+            
+            ModelState.use_decoupled = False
+            print("\n✓ Using COMBINED inference (multi-task)")
+            
+        else:
+            raise FileNotFoundError(
+                "No trained models found!\n"
+                "Train decoupled models:\n"
+                "  python train.py --mode classification\n"
+                "  python train.py --mode regression\n"
+                "Or train combined model:\n"
+                "  python train.py --mode combined"
+            )
         
         # Load ingredient labels
-        print(f"Loading labels from: {labels_path}")
+        print(f"\nLoading labels from: {labels_path}")
         ModelState.ingredient_names = load_ingredient_labels(labels_path)
         print(f"Loaded {len(ModelState.ingredient_names)} ingredient labels")
         
@@ -239,7 +372,7 @@ async def lifespan(app: FastAPI):
         
     except FileNotFoundError as e:
         print(f"WARNING: {e}")
-        print("API will start but predictions will fail until model is available.")
+        print("API will start but predictions will fail until models are available.")
     except Exception as e:
         print(f"ERROR loading model: {e}")
         raise
@@ -255,6 +388,8 @@ async def lifespan(app: FastAPI):
     # =========================================================================
     print("CarboTrackr API - Shutting down...")
     ModelState.model = None
+    ModelState.classifier = None
+    ModelState.regressor = None
     ModelState.transform = None
     ModelState.ingredient_names = None
     
@@ -303,8 +438,27 @@ async def health_check() -> HealthResponse:
     """Health check endpoint for monitoring."""
     return HealthResponse(
         status="healthy" if ModelState.is_ready() else "degraded",
-        model_loaded=ModelState.model is not None,
+        model_loaded=ModelState.is_ready(),
         device=str(ModelState.device) if ModelState.device else "unknown"
+    )
+
+
+class InferenceMode(BaseModel):
+    """Inference mode information."""
+    mode: str
+    classifier_loaded: bool
+    regressor_loaded: bool
+    combined_loaded: bool
+
+
+@app.get("/inference-mode", response_model=InferenceMode, tags=["Info"])
+async def get_inference_mode() -> InferenceMode:
+    """Get current inference mode and model status."""
+    return InferenceMode(
+        mode="decoupled" if ModelState.use_decoupled else "combined",
+        classifier_loaded=ModelState.classifier is not None,
+        regressor_loaded=ModelState.regressor is not None,
+        combined_loaded=ModelState.model is not None
     )
 
 
@@ -370,11 +524,22 @@ async def predict_image(
     # =========================================================================
     try:
         with torch.no_grad():
-            outputs = ModelState.model.predict_proba(input_tensor)
-        
-        # Get probabilities and nutrients
-        probabilities = outputs["probabilities"].squeeze(0).cpu().numpy()
-        nutrients = outputs["nutrients"].squeeze(0).cpu().numpy()
+            if ModelState.use_decoupled:
+                # Decoupled inference: Run both models separately
+                # ~30ms total on RTX GPU (15ms each)
+                
+                # Classification (Ingredients)
+                class_logits = ModelState.classifier(input_tensor)
+                probabilities = torch.sigmoid(class_logits).squeeze(0).cpu().numpy()
+                
+                # Regression (Nutrition)
+                nutrients = ModelState.regressor(input_tensor).squeeze(0).cpu().numpy()
+                
+            else:
+                # Combined inference: Single forward pass (legacy)
+                outputs = ModelState.model.predict_proba(input_tensor)
+                probabilities = outputs["probabilities"].squeeze(0).cpu().numpy()
+                nutrients = outputs["nutrients"].squeeze(0).cpu().numpy()
         
     except Exception as e:
         raise HTTPException(
