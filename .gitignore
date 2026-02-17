@@ -7,19 +7,32 @@ wheels/
 *.egg-info
 
 # Virtual environments
-.venv
+.venv/
 
-# Archive
-/archive
+# Archive (raw data)
+/archive/
 
-# Processed
-/processed_dataset
+# Processed dataset
+/processed_dataset/
 
 # Logs
-logs/
+/logs/
+
+# TensorBoard runs
+/runs/
 
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
-# Checkpoints
-checkpoints/
+# Model checkpoints (large files)
+/checkpoints/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS files
+.DS_Store
+Thumbs.db

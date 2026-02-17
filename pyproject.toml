@@ -33,6 +33,9 @@ dependencies = [
     "python-multipart>=0.0.6",
     # Experiment Tracking
     "tensorboard>=2.14.0",
+    "matplotlib>=3.10.8",
+    "seaborn>=0.13.2",
+    "ipykernel>=7.1.0",
 ]
 
 [project.optional-dependencies]

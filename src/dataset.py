@@ -1,14 +1,20 @@
 """
-Nutrition5k Dataset Module v2.0
+Nutrition5k Dataset Module v3.0
 ===============================
 PyTorch Lightning DataModule for the CarboTrackr food recognition dataset.
 
 Handles:
 - Loading aligned_metadata.csv with nutrition and ingredient labels
 - Train/Val/Test splits (80/10/10)
-- Enhanced Albumentations augmentation pipeline for small datasets
+- Production-grade Albumentations augmentation pipeline
 - MixUp augmentation for regularization
 - Efficient data loading optimized for i7 + NVIDIA GPU
+
+Key Changes v3.0:
+    - Refactored to use src.augmentation module
+    - Production-grade augmentation pipeline
+    - Configurable augmentation parameters
+    - Improved logging and observability
 
 Key Changes v2.0:
     - Added CoarseDropout (CutOut-style) augmentation
@@ -31,10 +37,12 @@ import numpy as np
 import pandas as pd
 import pytorch_lightning as pl
 import torch
-from albumentations.pytorch import ToTensorV2
 from PIL import Image
 from sklearn.model_selection import train_test_split
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+# Import from new augmentation module
+from src.augmentation import get_train_transforms, get_val_transforms
 
 
 # =============================================================================
@@ -129,11 +137,13 @@ class Nutrition5kDataset(Dataset):
         df: DataFrame with metadata (image paths, nutrition values, ingredient indices)
         data_root: Root directory containing processed images
         num_classes: Total number of ingredient classes
-        transform: Albumentations transform pipeline
+        transform: Albumentations transform pipeline (from src.augmentation)
         image_column: Column name for image path in metadata
         nutrition_stats: Dict with 'mean' and 'std' for normalization (optional)
         
     Example:
+        >>> from src.augmentation import get_train_transforms
+        >>> transform = get_train_transforms(image_size=224)
         >>> dataset = Nutrition5kDataset(df, Path("./processed_dataset"), 209, transform)
         >>> sample = dataset[0]
         >>> sample["image"].shape
@@ -235,118 +245,6 @@ class Nutrition5kDataset(Dataset):
         }
 
 
-def get_train_transforms(
-    image_size: int = 224,
-    mean: list[float] = [0.485, 0.456, 0.406],
-    std: list[float] = [0.229, 0.224, 0.225]
-) -> A.Compose:
-    """
-    Create enhanced training augmentation pipeline for small datasets.
-    
-    Includes:
-    - Resize to target size
-    - Strong geometric augmentation (affine transforms)
-    - Horizontal flip
-    - Enhanced color jitter for food images
-    - CoarseDropout (CutOut-style regularization)
-    - Gaussian noise for robustness
-    - ImageNet normalization
-    
-    Args:
-        image_size: Target image dimension (square)
-        mean: Normalization mean (ImageNet default)
-        std: Normalization std (ImageNet default)
-        
-    Returns:
-        Albumentations Compose pipeline
-    """
-    return A.Compose([
-        # Resize
-        A.Resize(image_size, image_size),
-        
-        # Geometric augmentation (enhanced for small dataset)
-        A.Affine(
-            translate_percent={"x": (-0.15, 0.15), "y": (-0.15, 0.15)},
-            scale=(0.85, 1.15),
-            rotate=(-20, 20),
-            p=0.7  # Increased probability
-        ),
-        A.HorizontalFlip(p=0.5),
-        
-        # Color augmentation (enhanced for food images)
-        A.OneOf([
-            A.RandomBrightnessContrast(
-                brightness_limit=0.25,
-                contrast_limit=0.25,
-                p=1.0
-            ),
-            A.ColorJitter(
-                brightness=0.2,
-                contrast=0.2,
-                saturation=0.2,
-                hue=0.1,
-                p=1.0
-            ),
-        ], p=0.5),
-        
-        A.HueSaturationValue(
-            hue_shift_limit=15,
-            sat_shift_limit=25,
-            val_shift_limit=15,
-            p=0.4
-        ),
-        
-        # Regularization augmentation (CutOut-style)
-        A.CoarseDropout(
-            num_holes_range=(4, 8),
-            hole_height_range=(int(image_size * 0.05), int(image_size * 0.15)),
-            hole_width_range=(int(image_size * 0.05), int(image_size * 0.15)),
-            # Note: fill_value removed - new albumentations uses fill=0 by default
-            p=0.3
-        ),
-        
-        # Noise for robustness
-        A.GaussNoise(std_range=(0.02, 0.08), p=0.2),
-        
-        # Blur (simulates out-of-focus images)
-        A.OneOf([
-            A.GaussianBlur(blur_limit=(3, 5), p=1.0),
-            A.MotionBlur(blur_limit=(3, 5), p=1.0),
-        ], p=0.1),
-        
-        # Normalize and convert to tensor
-        A.Normalize(mean=mean, std=std),
-        ToTensorV2()
-    ])
-
-
-def get_val_transforms(
-    image_size: int = 224,
-    mean: list[float] = [0.485, 0.456, 0.406],
-    std: list[float] = [0.229, 0.224, 0.225]
-) -> A.Compose:
-    """
-    Create validation/test transform pipeline.
-    
-    Only includes:
-    - Resize to target size
-    - ImageNet normalization
-    
-    Args:
-        image_size: Target image dimension (square)
-        mean: Normalization mean (ImageNet default)
-        std: Normalization std (ImageNet default)
-        
-    Returns:
-        Albumentations Compose pipeline
-    """
-    return A.Compose([
-        A.Resize(image_size, image_size),
-        A.Normalize(mean=mean, std=std),
-        ToTensorV2()
-    ])
-
-
 class Nutrition5kDataModule(pl.LightningDataModule):
     """
     PyTorch Lightning DataModule for Nutrition5k dataset.
@@ -388,6 +286,7 @@ class Nutrition5kDataModule(pl.LightningDataModule):
         val_split: float = 0.1,
         seed: int = 42,
         mixup_alpha: float = 0.2,  # MixUp augmentation
+        use_weighted_sampling: bool = False,  # v4.1: Class-balanced sampling
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
@@ -405,7 +304,8 @@ class Nutrition5kDataModule(pl.LightningDataModule):
         self.val_split = val_split
         self.test_split = 1.0 - train_split - val_split
         self.seed = seed
-        self.mixup_alpha = mixup_alpha  # MixUp augmentation parameter
+        self.mixup_alpha = mixup_alpha
+        self.use_weighted_sampling = use_weighted_sampling  # v4.1: For class imbalance
         
         # Datasets (initialized in setup())
         self.train_dataset: Nutrition5kDataset | None = None
@@ -530,19 +430,75 @@ class Nutrition5kDataModule(pl.LightningDataModule):
                 normalize_nutrition=True,
             )
     
+    def _compute_sample_weights(self) -> torch.Tensor:
+        """
+        Compute sample weights for WeightedRandomSampler based on ingredient frequency.
+        
+        Samples with rare ingredients get higher weights to ensure they're seen more often.
+        This helps with the severe class imbalance in multi-label ingredient classification.
+        
+        Returns:
+            Tensor of sample weights (one per training sample)
+        """
+        # Count ingredient frequencies in training set
+        ingredient_counts = np.zeros(self.num_classes, dtype=np.float32)
+        
+        for idx in range(len(self.train_dataset)):
+            row = self.train_dataset.df.iloc[idx]
+            indices = ast.literal_eval(row["ingredient_label_indices"])
+            for ing_idx in indices:
+                if 0 <= ing_idx < self.num_classes:
+                    ingredient_counts[ing_idx] += 1
+        
+        # Compute inverse frequency weights (add smoothing to avoid division by zero)
+        # Rarer ingredients get higher weights
+        ingredient_weights = 1.0 / (ingredient_counts + 1.0)
+        ingredient_weights = ingredient_weights / ingredient_weights.sum() * self.num_classes
+        
+        # Compute sample weight as mean of its ingredient weights
+        sample_weights = []
+        for idx in range(len(self.train_dataset)):
+            row = self.train_dataset.df.iloc[idx]
+            indices = ast.literal_eval(row["ingredient_label_indices"])
+            if indices:
+                weight = np.mean([ingredient_weights[i] for i in indices if 0 <= i < self.num_classes])
+            else:
+                weight = 1.0
+            sample_weights.append(weight)
+        
+        return torch.tensor(sample_weights, dtype=torch.float32)
+    
     def train_dataloader(self) -> DataLoader:
-        """Create training DataLoader with shuffling and optional MixUp."""
+        """
+        Create training DataLoader with optional weighted sampling and MixUp.
+        
+        Weighted sampling helps with class imbalance by oversampling rare ingredients.
+        """
         from functools import partial
+        from torch.utils.data import WeightedRandomSampler
         
         # Use MixUp collate if alpha > 0
         collate_fn = None
         if self.mixup_alpha > 0:
             collate_fn = partial(mixup_collate_fn, alpha=self.mixup_alpha)
         
+        # Use weighted sampling if enabled (improves rare ingredient recall)
+        sampler = None
+        shuffle = True
+        if self.use_weighted_sampling:
+            sample_weights = self._compute_sample_weights()
+            sampler = WeightedRandomSampler(
+                weights=sample_weights,
+                num_samples=len(sample_weights),
+                replacement=True
+            )
+            shuffle = False  # Sampler handles shuffling
+        
         return DataLoader(
             self.train_dataset,
             batch_size=self.batch_size,
-            shuffle=True,
+            shuffle=shuffle,
+            sampler=sampler,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
             persistent_workers=True if self.num_workers > 0 else False,

@@ -828,12 +828,17 @@ class CarboNetRegressor(pl.LightningModule):
     Decoupled from classification to prevent loss interference.
     Uses EfficientNetV2-B0 backbone with Huber Loss for robustness.
     
+    v4.1 Changes:
+        - Configurable Huber delta (default 1.5, was 10.0)
+        - Smaller delta = more robust to calorie outliers
+    
     Args:
         num_nutrients: Number of nutrition outputs (default: 4 - Cal, Fat, Carb, Protein)
         backbone_name: timm model name (default: 'tf_efficientnetv2_b0')
         pretrained: Load ImageNet pretrained weights (default: True)
         dropout_rate: Dropout probability (default: 0.2)
         learning_rate: Initial learning rate (default: 1e-3)
+        huber_delta: Huber loss delta parameter (default: 1.5)
     """
     
     def __init__(
@@ -843,11 +848,13 @@ class CarboNetRegressor(pl.LightningModule):
         pretrained: bool = True,
         dropout_rate: float = 0.2,
         learning_rate: float = 1e-3,
+        huber_delta: float = 1.5,  # v4.1: Configurable, reduced from 10.0
     ) -> None:
         super().__init__()
         self.save_hyperparameters()
         
         self.num_nutrients = num_nutrients
+        self.huber_delta = huber_delta
         
         # =====================================================================
         # Backbone: EfficientNetV2-B0 via timm
@@ -895,7 +902,10 @@ class CarboNetRegressor(pl.LightningModule):
         # =====================================================================
         # Loss Function
         # =====================================================================
-        self.loss_fn = nn.HuberLoss(delta=10.0)
+        # Huber Loss with configurable delta for robustness to calorie outliers
+        # Smaller delta = more like MAE for large errors (robust)
+        # Larger delta = more like MSE for small errors (smooth)
+        self.loss_fn = nn.HuberLoss(delta=self.huber_delta)
         
         # =====================================================================
         # Metrics

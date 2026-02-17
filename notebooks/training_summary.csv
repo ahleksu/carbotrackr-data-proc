@@ -1,0 +1,11 @@
+Metric,Classifier,Regressor
+Total Epochs,138,134
+Total Training Time (min),30.966666666666665,29.73833333333333
+Best Epoch,112,84
+Best Val Loss,0.0146,0.0702
+Final Val Loss,0.015,0.7221
+Train-Val Gap (Final),0.011699999999999999,0.11769999999999992
+Primary Metric (Best),F1: 0.5882,MAE: 56.7 kCal
+Primary Metric (Final),F1: 0.5764,MAE: 80.1 kCal
+Loss Std Dev,0.007350974268883533,0.9871930329376641
+Improvement Rate (early vs late),0.2685,72.8 kCal

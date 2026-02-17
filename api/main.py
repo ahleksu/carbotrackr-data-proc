@@ -1,11 +1,12 @@
 """
-CarboTrackr FastAPI Inference Server
-====================================
+CarboTrackr FastAPI Inference Server v2.0
+=========================================
 Production API for food recognition using the trained CarboNet models.
 
 Supports:
     - Decoupled models (v3.0): Separate classifier and regressor
-    - Combined model (legacy): Single multi-task model
+    - Auto-discovery of latest trained models from runs/ directory
+    - Proper nutrition denormalization
 
 Endpoints:
     POST /predict/image - Predict ingredients and nutrition from food image
@@ -41,6 +42,7 @@ from src.model import CarboNet, CarboNetClassifier, CarboNetRegressor
 # =============================================================================
 
 CONFIG_PATH = Path("configs/config.yaml")
+RUNS_DIR = Path("runs")
 DEFAULT_MODEL_PATH = Path("checkpoints/carbonet-best.ckpt")
 DEFAULT_CLASSIFIER_PATH = Path("checkpoints/carbonet-classifier-best.ckpt")
 DEFAULT_REGRESSOR_PATH = Path("checkpoints/carbonet-regressor-best.ckpt")
@@ -53,6 +55,49 @@ def load_config() -> dict[str, Any]:
         with open(CONFIG_PATH, "r") as f:
             return yaml.safe_load(f)
     return {}
+
+
+def find_latest_checkpoint(mode: str) -> Path | None:
+    """
+    Find the latest checkpoint for a given mode from runs/ directory.
+    
+    Searches for the most recent run directory containing the specified mode
+    and returns the path to the best checkpoint.
+    
+    Args:
+        mode: Either 'classification' or 'regression'
+        
+    Returns:
+        Path to the best checkpoint, or None if not found
+    """
+    if not RUNS_DIR.exists():
+        return None
+    
+    # Find all run directories matching the mode
+    run_dirs = sorted(
+        [d for d in RUNS_DIR.iterdir() if d.is_dir() and mode in d.name],
+        reverse=True  # Most recent first (timestamp-sorted)
+    )
+    
+    for run_dir in run_dirs:
+        checkpoint_dir = run_dir / "checkpoints"
+        if checkpoint_dir.exists():
+            # Look for the best checkpoint
+            best_checkpoint = checkpoint_dir / f"carbonet-{mode.split('_')[0][:10]}-best.ckpt"
+            if best_checkpoint.exists():
+                return best_checkpoint
+            
+            # Alternative naming patterns
+            patterns = [
+                f"carbonet-{mode[:10]}*-best.ckpt",
+                "carbonet-classifier-best.ckpt" if "class" in mode else "carbonet-regressor-best.ckpt",
+            ]
+            for pattern in patterns:
+                matches = list(checkpoint_dir.glob(pattern))
+                if matches:
+                    return matches[0]
+    
+    return None
 
 
 # =============================================================================
@@ -111,6 +156,10 @@ class ModelState:
     config: dict[str, Any] = {}
     use_decoupled: bool = False  # True if using separate models
     
+    # Nutrition denormalization stats (from training data)
+    # Must match the values used during training
+    nutrition_stats: dict[str, np.ndarray] | None = None
+    
     @classmethod
     def is_ready(cls) -> bool:
         """Check if models are loaded and ready for inference."""
@@ -121,6 +170,28 @@ class ModelState:
                 cls.transform is not None
             )
         return cls.model is not None and cls.transform is not None
+    
+    @classmethod
+    def denormalize_nutrition(cls, normalized: np.ndarray) -> np.ndarray:
+        """
+        Convert normalized nutrition values back to original scale.
+        
+        Args:
+            normalized: Normalized values [cal, fat, carb, protein]
+            
+        Returns:
+            Denormalized values in original units (kcal, g, g, g)
+        """
+        if cls.nutrition_stats is None:
+            # Fallback to default stats if not loaded
+            # These should match Nutrition5kDataset.DEFAULT_NUTRITION_STATS
+            mean = np.array([250.0, 15.0, 25.0, 15.0], dtype=np.float32)
+            std = np.array([200.0, 15.0, 20.0, 12.0], dtype=np.float32)
+        else:
+            mean = cls.nutrition_stats["mean"]
+            std = cls.nutrition_stats["std"]
+        
+        return normalized * std + mean
 
 
 def get_inference_transform(image_size: int = 224) -> A.Compose:
@@ -238,11 +309,39 @@ def load_regressor(
     model.to(device)
     
     return model
-    )
-    model.eval()
-    model.to(device)
+
+
+def load_nutrition_stats(run_dir: Path) -> dict[str, np.ndarray] | None:
+    """
+    Load nutrition normalization stats from a run's resolved config.
     
-    return model
+    Falls back to default stats if not available.
+    
+    Args:
+        run_dir: Path to the run directory containing config_resolved.yaml
+        
+    Returns:
+        Dictionary with 'mean' and 'std' arrays, or None
+    """
+    # Try to load from the run's saved metadata
+    config_path = run_dir / "config_resolved.yaml"
+    if config_path.exists():
+        with open(config_path, "r") as f:
+            config = yaml.safe_load(f)
+        
+        # Check if nutrition stats were saved
+        stats = config.get("nutrition_stats")
+        if stats:
+            return {
+                "mean": np.array(stats["mean"], dtype=np.float32),
+                "std": np.array(stats["std"], dtype=np.float32),
+            }
+    
+    # Return default stats matching Nutrition5kDataset.DEFAULT_NUTRITION_STATS
+    return {
+        "mean": np.array([250.0, 15.0, 25.0, 15.0], dtype=np.float32),
+        "std": np.array([200.0, 15.0, 20.0, 12.0], dtype=np.float32),
+    }
 
 
 def load_ingredient_labels(labels_path: Path) -> dict[int, str]:
@@ -282,14 +381,16 @@ async def lifespan(app: FastAPI):
     Cleans up resources on shutdown.
     
     Model Loading Priority:
-        1. Try decoupled models (classifier + regressor) first
-        2. Fall back to combined model if decoupled not available
+        1. Auto-discover from runs/ directory (latest training runs)
+        2. Check explicit paths in config
+        3. Check default checkpoint paths
+        4. Fall back to combined model if decoupled not available
     """
     # =========================================================================
     # Startup: Load Model(s)
     # =========================================================================
     print("=" * 60)
-    print("CarboTrackr API - Starting up...")
+    print("CarboTrackr API v2.0 - Starting up...")
     print("=" * 60)
     
     # Load configuration
@@ -301,16 +402,53 @@ async def lifespan(app: FastAPI):
     )
     print(f"Using device: {ModelState.device}")
     
-    # Get paths from config or use defaults
+    # Get paths from config
     inference_config = ModelState.config.get("inference", {})
     
-    # Decoupled model paths
-    classifier_path = Path(
-        inference_config.get("classifier_checkpoint", DEFAULT_CLASSIFIER_PATH)
-    )
-    regressor_path = Path(
-        inference_config.get("regressor_checkpoint", DEFAULT_REGRESSOR_PATH)
-    )
+    # =========================================================================
+    # Auto-discover checkpoints from runs/ directory
+    # =========================================================================
+    classifier_path = None
+    regressor_path = None
+    classifier_run_dir = None
+    regressor_run_dir = None
+    
+    # 1. Try auto-discovery from runs/
+    print("\n🔍 Searching for trained models...")
+    
+    auto_classifier = find_latest_checkpoint("classification")
+    if auto_classifier:
+        classifier_path = auto_classifier
+        classifier_run_dir = auto_classifier.parent.parent
+        print(f"  ✓ Found classifier: {classifier_path}")
+    
+    auto_regressor = find_latest_checkpoint("regression")
+    if auto_regressor:
+        regressor_path = auto_regressor
+        regressor_run_dir = auto_regressor.parent.parent
+        print(f"  ✓ Found regressor: {regressor_path}")
+    
+    # 2. Override with explicit config paths if specified
+    if inference_config.get("classifier_checkpoint"):
+        explicit_path = Path(inference_config["classifier_checkpoint"])
+        if explicit_path.exists():
+            classifier_path = explicit_path
+            print(f"  → Using config classifier: {classifier_path}")
+    
+    if inference_config.get("regressor_checkpoint"):
+        explicit_path = Path(inference_config["regressor_checkpoint"])
+        if explicit_path.exists():
+            regressor_path = explicit_path
+            print(f"  → Using config regressor: {regressor_path}")
+    
+    # 3. Fall back to default paths
+    if classifier_path is None and DEFAULT_CLASSIFIER_PATH.exists():
+        classifier_path = DEFAULT_CLASSIFIER_PATH
+        print(f"  → Using default classifier: {classifier_path}")
+    
+    if regressor_path is None and DEFAULT_REGRESSOR_PATH.exists():
+        regressor_path = DEFAULT_REGRESSOR_PATH
+        print(f"  → Using default regressor: {regressor_path}")
     
     # Combined model path (legacy)
     combined_model_path = Path(
@@ -329,7 +467,7 @@ async def lifespan(app: FastAPI):
     
     try:
         # Priority: Try loading decoupled models first
-        if classifier_path.exists() and regressor_path.exists():
+        if classifier_path and regressor_path and classifier_path.exists() and regressor_path.exists():
             print("\n📊 Loading DECOUPLED models (v3.0)...")
             print(f"  - Classifier: {classifier_path}")
             ModelState.classifier = load_classifier(classifier_path, ModelState.device)
@@ -338,6 +476,14 @@ async def lifespan(app: FastAPI):
             print(f"  - Regressor: {regressor_path}")
             ModelState.regressor = load_regressor(regressor_path, ModelState.device)
             print(f"    ✓ Loaded ({ModelState.regressor.num_nutrients} nutrients)")
+            
+            # Load nutrition stats for denormalization
+            if regressor_run_dir:
+                ModelState.nutrition_stats = load_nutrition_stats(regressor_run_dir)
+                print(f"    ✓ Nutrition stats loaded from {regressor_run_dir.name}")
+            else:
+                ModelState.nutrition_stats = load_nutrition_stats(Path("."))
+                print("    ⚠ Using default nutrition stats")
             
             ModelState.use_decoupled = True
             print("\n✓ Using DECOUPLED inference (classifier + regressor)")
@@ -348,6 +494,7 @@ async def lifespan(app: FastAPI):
             ModelState.model = load_model(combined_model_path, ModelState.device)
             print(f"    ✓ Loaded ({ModelState.model.hparams.backbone_name})")
             
+            ModelState.nutrition_stats = load_nutrition_stats(Path("."))
             ModelState.use_decoupled = False
             print("\n✓ Using COMBINED inference (multi-task)")
             
@@ -573,14 +720,21 @@ async def predict_image(
         sorted(confidence_scores.items(), key=lambda x: x[1], reverse=True)
     )
     
+    # Denormalize nutrition values back to original scale
+    # Model outputs normalized values, we need kcal and grams
+    denorm_nutrients = ModelState.denormalize_nutrition(nutrients)
+    
+    # Ensure non-negative values (nutrition can't be negative)
+    denorm_nutrients = np.maximum(denorm_nutrients, 0)
+    
     # Build response
     return PredictionResponse(
         dish=sorted(detected_ingredients),  # Alphabetically sorted
         nutrition=NutritionInfo(
-            calories=round(float(nutrients[0]), 1),
-            fat=round(float(nutrients[1]), 2),
-            carb=round(float(nutrients[2]), 2),
-            protein=round(float(nutrients[3]), 2)
+            calories=round(float(denorm_nutrients[0]), 1),
+            fat=round(float(denorm_nutrients[1]), 2),
+            carb=round(float(denorm_nutrients[2]), 2),
+            protein=round(float(denorm_nutrients[3]), 2)
         ),
         confidence_scores=confidence_scores
     )
@@ -605,6 +759,51 @@ async def list_ingredients() -> dict[str, Any]:
         "count": len(ingredients),
         "ingredients": sorted(ingredients)
     }
+
+
+@app.get("/model-info", tags=["Info"])
+async def get_model_info() -> dict[str, Any]:
+    """
+    Get detailed information about loaded models.
+    
+    Returns:
+        Dictionary with model architecture and configuration details
+    """
+    info = {
+        "inference_mode": "decoupled" if ModelState.use_decoupled else "combined",
+        "device": str(ModelState.device),
+        "ready": ModelState.is_ready(),
+    }
+    
+    if ModelState.use_decoupled:
+        if ModelState.classifier:
+            info["classifier"] = {
+                "num_ingredients": ModelState.classifier.num_ingredients,
+                "backbone": ModelState.classifier.hparams.get("backbone_name", "unknown"),
+                "dropout_rate": ModelState.classifier.hparams.get("dropout_rate", "unknown"),
+            }
+        if ModelState.regressor:
+            info["regressor"] = {
+                "num_nutrients": ModelState.regressor.num_nutrients,
+                "backbone": ModelState.regressor.hparams.get("backbone_name", "unknown"),
+                "huber_delta": ModelState.regressor.hparams.get("huber_delta", "unknown"),
+            }
+    else:
+        if ModelState.model:
+            info["model"] = {
+                "backbone": ModelState.model.hparams.get("backbone_name", "unknown"),
+                "num_classes": ModelState.model.hparams.get("num_classes", "unknown"),
+                "num_nutrients": ModelState.model.hparams.get("num_nutrients", "unknown"),
+            }
+    
+    if ModelState.nutrition_stats:
+        info["nutrition_normalization"] = {
+            "mean": ModelState.nutrition_stats["mean"].tolist(),
+            "std": ModelState.nutrition_stats["std"].tolist(),
+            "labels": ["calories (kcal)", "fat (g)", "carb (g)", "protein (g)"],
+        }
+    
+    return info
 
 
 # =============================================================================
